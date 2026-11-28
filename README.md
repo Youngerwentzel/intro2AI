@@ -1,0 +1,294 @@
+# AIAA 2205 — Image Captioning
+
+A clean, reproducible training codebase for the course project "generate one English
+description per image".  The design follows the team plan: a **frozen pretrained image
+encoder**, a **trainable bridge**, and a **trainable Transformer decoder**, trained
+jointly on the caption loss and selected on validation MiniLM similarity.
+
+```text
+Image 224×224
+  → frozen EfficientNet-B0 (ImageNet)          [320, 7, 7]
+  → 49 visual tokens                           [49, 320]
+  → trainable bridge (Linear → LayerNorm → Dropout)
+  → Transformer memory                         [49, 256]
+  → trainable 2-layer pre-LN Transformer decoder (4 heads, FFN 512, dropout 0.25)
+  → greedy caption
+```
+
+Baseline validation score (2,500 images, mean MiniLM cosine similarity): **0.5572**
+(best epoch 15 of 19; see [RESULTS.md](RESULTS.md)).
+See [RESULTS.md](RESULTS.md) for the learning curve and experiment table.
+
+---
+
+## Repository layout
+
+```text
+caption-project/
+├── configs/
+│   ├── baseline.yaml              # shared reference configuration
+│   ├── exp_bridge_linear.yaml     # experiment A: Linear vs Linear+LN+Dropout
+│   ├── exp_decoder_1layer.yaml    # experiment B: 1 vs 2 decoder layers
+│   └── exp_lr_3e-4.yaml           # experiment C: lr 3e-4 vs 1e-3
+├── caption/                       # importable package (no side effects)
+│   ├── config.py                  # typed YAML config + data-root discovery
+│   ├── data.py                    # labels, tokenizer, vocabulary, dataset
+│   ├── features.py                # frozen encoder, preprocessing, feature cache
+│   ├── model.py                   # bridge, decoder, greedy generation
+│   ├── evaluator.py               # frozen MiniLM metric (course evaluation)
+│   ├── pipeline.py                # feature loading, checkpoints, prediction I/O
+│   ├── train.py                   # epoch loop, validation, early stopping
+│   └── utils.py                   # device, seeds, logging, metadata
+├── scripts/
+│   ├── prepare_features.py        # build train/val feature caches
+│   ├── train.py                   # run one experiment
+│   ├── evaluate.py                # score a CSV with the course metric
+│   ├── predict.py                 # validation/test inference from a checkpoint
+│   └── export_model.py            # bundle encoder+bridge+decoder (< 200 MB)
+├── tests/self_test.py             # offline checks (optionally MiniLM/data)
+├── docs/SUBMISSION.md             # packaging checklist for the course ZIP
+├── features/                      # cached frozen-encoder features (gitignored)
+├── runs/                          # one directory per experiment (gitignored)
+├── requirements.txt
+└── README.md
+```
+
+Course data and the `Text_Embedding_Model/` evaluator are **not** copied into this
+repository.  Point the scripts at the instructor-provided `AIAA2205Project/` folder.
+
+---
+
+## Setup
+
+Tested with Python 3.14 on macOS (Apple M5, MPS); CPU and CUDA also work.
+
+```bash
+cd caption-project
+python3 -m venv .venv && source .venv/bin/activate   # optional
+python -m pip install -r requirements.txt
+python tests/self_test.py                            # fast offline checks
+```
+
+### Locating the course data
+
+The scripts need `Training/`, `Validation/`, `Test/`, `Training_Labels.csv`,
+`Validation_Labels.csv`, `Text_Embedding_Model/`.  Precedence:
+
+1. `--data-root /path/to/AIAA2205Project`
+2. `AIAA_DATA_ROOT` environment variable
+3. `data_root` in the YAML
+4. auto-detection: `./data/AIAA2205Project`, `../AIAA2205Project`,
+   `../intro2AI/AIAA2205Project`, `~/Desktop/AIAA2205Project`
+
+Nothing is copied or modified inside the data folder.
+
+---
+
+## Quickstart
+
+Run all commands from the repository root.
+
+```bash
+export DATA_ROOT=/path/to/AIAA2205Project
+
+# 0) verify the metric and the data wiring
+python tests/self_test.py --data-root "$DATA_ROOT" --with-minilm
+
+# 1) precompute frozen encoder features (~1 min on MPS, ~430 MB on disk)
+python scripts/prepare_features.py --config configs/baseline.yaml --data-root "$DATA_ROOT"
+
+# 2) train the baseline (~20 s/epoch on MPS; writes runs/baseline/)
+python scripts/train.py --config configs/baseline.yaml --data-root "$DATA_ROOT"
+
+# 3) rescore the best validation predictions independently
+python scripts/evaluate.py \
+    --predictions runs/baseline/val_predictions/best.csv \
+    --data-root "$DATA_ROOT"
+
+# 4) export a self-contained checkpoint (encoder + bridge + decoder)
+python scripts/export_model.py --checkpoint runs/baseline/checkpoints/best.pt
+
+# 5) final Test inference (run only after the model/generation settings are frozen)
+python scripts/predict.py --final-model runs/baseline/model/final_model.pt \
+    --split test --data-root "$DATA_ROOT" --output test_predictions.csv
+```
+
+`prepare_features.py` is optional for training: `train.py` will build a missing cache
+automatically.  Pre-building it once and sharing it saves every teammate a minute.
+
+---
+
+## Feature cache (why training is cheap)
+
+The encoder is frozen, so its outputs are deterministic and can be computed once:
+
+| Split | Shape | dtype | Size |
+| --- | --- | --- | --- |
+| Training | `[12000, 49, 320]` | float16 | 359 MB |
+| Validation | `[2500, 49, 320]` | float16 | 75 MB |
+
+`features/manifest.json` records the encoder name, preprocessing, tensor shape and a
+**SHA-256 of the encoder weights**.  Loading a cache with a different encoder or
+preprocessing raises an error instead of silently training on stale features.  The
+trainer casts each batch to float32 before the bridge; the cache itself stays fp16.
+
+To share the cache within the team, copy `features/*.pt` between machines (or let each
+teammate rebuild it, ~1 min).  Do **not** mix caches built with different encoder
+weights or preprocessing.  Caches are gitignored because they are large and derived.
+
+The Test split is never cached during training or model selection; `predict.py`
+streams it through the encoder only at final-inference time.
+
+---
+
+## Configuration
+
+Every run is fully described by one YAML file; the resolved config is written to
+`runs/<name>/config.json`.  Edit YAML rather than code.
+
+| Block | Key choices (baseline) |
+| --- | --- |
+| `data` | `max_len: 36`, `min_freq: 2` (vocabulary from training captions only) |
+| `encoder` | `tf_efficientnet_b0.in1k`, frozen, spatial `[49,320]`, 224×224, fp16 cache |
+| `model` | `d_model: 256`, `nhead: 4`, `num_layers: 2`, `dim_feedforward: 512`, `dropout: 0.25`, `bridge: linear_ln_dropout` |
+| `train` | batch 64, AdamW lr 1e-3, weight decay 0.05, label smoothing 0.1, 100-step warmup, grad clip 1.0, 20 epochs, early-stop patience 4 |
+| `generation` | greedy, max 25 new tokens, at least 1 token, `<UNK>` forbidden |
+| `eval` | frozen `Text_Embedding_Model/`, MiniLM max length 64 |
+
+Baseline rationale: the encoder is the only pretrained component and stays frozen, so
+the 2.45 M trainable parameters (bridge + decoder) are learned purely from the 12,000
+course training captions.  Pre-LN decoder layers keep constant-LR training stable; the
+100-step warmup avoids early divergence.  Dropout 0.25, weight decay 0.05 and label
+smoothing 0.1 were chosen on validation: they reduced overfitting and raised the best
+validation similarity from 0.5404 (dropout 0.1, no label smoothing) to 0.5572, while a
+stronger setting (dropout 0.3, weight decay 0.1) fell back to 0.5496.  No image
+augmentation is used, keeping preprocessing deterministic across
+training/validation/inference.
+
+### Command-line overrides
+
+```bash
+python scripts/train.py --config configs/baseline.yaml \
+    --output-dir runs/my_try --epochs 12 --lr 5e-4 --batch-size 32 --device mps --seed 7
+python scripts/train.py --config configs/baseline.yaml \
+    --resume runs/my_try/checkpoints/latest.pt
+```
+
+Useful flags: `--force-features` (rebuild cache), `--overwrite` (replace an existing
+run), `--resume [path]` (continue with model, optimizer and RNG state).
+
+---
+
+## Controlled experiments
+
+Each experiment copies `configs/baseline.yaml`, changes **one factor**, and writes its
+own `runs/<experiment>/`.  Everything else — data, encoder, vocabulary, preprocessing,
+optimizer, batch size, epochs, seed, validation procedure — stays fixed.
+
+| ID | Owner | Config | Change vs baseline | Trained modules |
+| --- | --- | --- | --- | --- |
+| baseline | shared | `configs/baseline.yaml` | — | bridge + decoder |
+| A | | `configs/exp_bridge_linear.yaml` | `bridge: linear` (no LayerNorm/Dropout) | bridge + decoder |
+| B | | `configs/exp_decoder_1layer.yaml` | `num_layers: 1` | bridge + decoder |
+| C | | `configs/exp_lr_3e-4.yaml` | `lr: 3e-4` | bridge + decoder |
+
+```bash
+python scripts/train.py --config configs/exp_bridge_linear.yaml --data-root "$DATA_ROOT"
+python scripts/train.py --config configs/exp_decoder_1layer.yaml --data-root "$DATA_ROOT"
+python scripts/train.py --config configs/exp_lr_3e-4.yaml --data-root "$DATA_ROOT"
+```
+
+Rules for a fair comparison:
+
+- Reuse the **same feature caches** (same encoder weights/preprocessing) and the same
+  training/validation splits.
+- Initialize a **fresh bridge and decoder** per experiment; never reinitialize between
+  epochs.  `train.py` creates the model and optimizer once per run.
+- Select on `best_val_similarity` only.  Do not use Test for selection.
+- Do not splice a bridge from one run with a decoder from another; they were trained
+  together.
+
+Results go into the shared table in [RESULTS.md](RESULTS.md).  With multiple GPUs,
+each experiment can run in parallel; on one GPU, queue them and check memory/throughput
+before launching another process.
+
+---
+
+## Run directory
+
+```text
+runs/baseline/
+├── config.json                 # fully resolved configuration
+├── vocab.json                  # token list + special ids + min_freq
+├── metrics.jsonl               # one JSON record per epoch
+├── run_info.json               # versions, git commit, feature hashes, summary
+├── samples_best.json           # fixed/easy/hard qualitative examples
+├── checkpoints/
+│   ├── latest.pt               # model + optimizer + RNG (resume)
+│   └── best.pt                 # best validation similarity (export source)
+├── val_predictions/
+│   ├── best.csv                # image_id,description for the best epoch
+│   └── latest.csv              # most recent validation predictions
+└── model/
+    └── final_model.pt          # encoder+bridge+decoder, < 200 MB (export)
+```
+
+The training checkpoint stores the architecture, vocabulary, generation settings,
+feature-cache hashes and RNG state, so `--resume` and `export_model.py` reconstruct the
+model exactly.  The final model additionally embeds the frozen encoder weights, so
+inference needs no network access beyond `pip install -r requirements.txt`.
+
+---
+
+## Evaluation protocol
+
+The course metric is the mean cosine similarity between MiniLM sentence embeddings of
+the generated and reference descriptions.  `caption/evaluator.py` reproduces the
+notebook exactly: `AutoModel` last hidden state → attention-mask mean pooling → L2
+normalisation → dot product → arithmetic mean.  The self-test on
+`Validation_Predictions_Example.csv` returns the same **0.512660** as the provided
+`eval.py`/notebook.
+
+- Reference embeddings are computed once per process and cached.
+- Validation captions are used for scoring/early stopping only, never for gradients.
+- Test captions are not provided and Test images are used only for final inference.
+- Greedy decoding never receives a reference prefix, never emits `<PAD>/<BOS>/<UNK>`,
+  and always emits at least one token, so descriptions are non-empty.
+
+Scores on Apple MPS can vary by tiny amounts between runs because some kernels are not
+bitwise deterministic; the seed, data order and model initialization are fixed.
+
+---
+
+## Baseline results
+
+See [RESULTS.md](RESULTS.md) for the full per-epoch table and the team's comparison
+table.
+
+| Run | Best epoch | Val MiniLM | Runtime | Best checkpoint |
+| --- | ---: | ---: | ---: | ---: |
+| baseline | 15 | 0.5572 | 6m 23s | 9.4 MB |
+
+The exported `final_model.pt` (encoder + bridge + decoder) is **23.4 MB**, well below
+the 200,000,000-byte course limit.
+
+---
+
+## Final submission
+
+[docs/SUBMISSION.md](docs/SUBMISSION.md) maps this repository to the required
+`Group_ID/` structure (`test_predictions.csv`, `report.pdf`, `code/`,
+`model/final_model.pt`) and lists the final checks.  Do not copy the course dataset or
+`Text_Embedding_Model/` into the submission.
+
+---
+
+## Course constraints respected
+
+- Only the provided training images/captions are used to fit parameters.
+- Validation is used for model selection/early stopping, not for gradients.
+- Test is touched only by `scripts/predict.py --split test` after selection.
+- The encoder is a pretrained ImageNet CNN (allowed); no pretrained text decoder,
+  captioning model, external image-caption data, or vision-language API is used.
+- `all-MiniLM-L6-v2` is frozen, used only for scoring, and never back-propagated
+  through or included in the generation model.

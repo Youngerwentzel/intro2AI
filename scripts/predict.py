@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""Generate a prediction CSV from a trained checkpoint or a self-contained model.
+
+Examples
+--------
+    # Validation predictions + MiniLM score (uses a training checkpoint)
+    python scripts/predict.py --checkpoint runs/baseline/checkpoints/best.pt \
+        --split validation --data-root /path/to/AIAA2205Project
+
+    # Final Test predictions from the exported model (no encoder download needed)
+    python scripts/predict.py --final-model runs/baseline/model/final_model.pt \
+        --split test --data-root /path/to/AIAA2205Project --output test_predictions.csv
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import torch
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from caption.config import ExperimentConfig, resolve_data_root  # noqa: E402
+from caption.data import CaptionVocabulary, load_split  # noqa: E402
+from caption.evaluator import MiniLMEvaluator  # noqa: E402
+from caption.features import (  # noqa: E402
+    build_encoder,
+    build_transform,
+    encoder_state_sha256,
+)
+from caption.model import build_model_from_architecture  # noqa: E402
+from caption.pipeline import load_checkpoint, write_predictions_csv  # noqa: E402
+from caption.utils import (  # noqa: E402
+    format_duration,
+    get_device,
+    json_dump,
+)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--checkpoint", help="training checkpoint (best.pt or latest.pt)")
+    source.add_argument("--final-model", help="exported final_model.pt (encoder + bridge + decoder)")
+    parser.add_argument("--split", choices=["validation", "test"], default="validation")
+    parser.add_argument("--data-root", default=None, help="folder containing the course data")
+    parser.add_argument("--output", default=None, help="output CSV path")
+    parser.add_argument("--device", default="auto", help="auto|mps|cuda|cpu")
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--no-score", action="store_true", help="skip MiniLM scoring for validation")
+    parser.add_argument("--limit", type=int, default=None, help="debug: only the first N images")
+    parser.add_argument("--json-out", default=None)
+    return parser.parse_args()
+
+
+def load_inference_assets(args, cfg: ExperimentConfig | None):
+    """Return (model, vocabulary, generation, encoder, image_size, expected_hash)."""
+    if args.final_model:
+        payload = torch.load(args.final_model, map_location="cpu", weights_only=False)
+        if payload.get("format") != "caption-final-v1":
+            raise ValueError(f"{args.final_model} is not a caption-final-v1 model")
+        model = build_model_from_architecture(payload["architecture"])
+        model.load_state_dict(payload["model_state"], strict=True)
+        vocabulary = CaptionVocabulary.from_dict(payload["vocabulary"])
+        encoder_name = payload["encoder_name"]
+        image_size = int(payload.get("image_size", 224))
+        expected_hash = payload.get("encoder_state_sha256")
+        encoder = build_encoder(encoder_name, pretrained=False)
+        encoder.load_state_dict(payload["encoder_state"], strict=True)
+        if expected_hash and encoder_state_sha256(encoder) != expected_hash:
+            raise ValueError("Encoder weights in final_model.pt do not match their recorded hash")
+        generation = payload["generation"]
+        return model, vocabulary, generation, encoder, image_size, expected_hash, cfg
+
+    checkpoint = load_checkpoint(args.checkpoint, map_location="cpu")
+    cfg = ExperimentConfig.from_dict(checkpoint["config"])
+    model = build_model_from_architecture(checkpoint["architecture"])
+    model.load_state_dict(checkpoint["model_state"], strict=True)
+    vocabulary = CaptionVocabulary.from_dict(checkpoint["vocabulary"])
+    expected_hash = checkpoint.get("feature_meta", {}).get("train_sha256")
+    encoder = build_encoder(cfg.encoder.name, pretrained=True)
+    if expected_hash and encoder_state_sha256(encoder) != expected_hash:
+        raise ValueError(
+            "The pretrained encoder available now does not match the weights used to "
+            "build the feature cache. Re-run feature extraction or pass the matching "
+            "timm weights cache."
+        )
+    generation = checkpoint["generation"]
+    return model, vocabulary, generation, encoder, int(cfg.encoder.image_size), expected_hash, cfg
+
+
+def main() -> int:
+    args = parse_args()
+    started = time.perf_counter()
+    device = get_device(args.device)
+    print(f"[predict] device={device} | split={args.split}")
+
+    cfg = None
+    if args.final_model:
+        payload = torch.load(args.final_model, map_location="cpu", weights_only=False)
+        cfg = ExperimentConfig.from_dict(payload["config"])
+    data_root = resolve_data_root(args.data_root, cfg.data_root if cfg else None, repo_root=ROOT)
+    print(f"[predict] data root={data_root}")
+
+    model, vocabulary, generation, encoder, image_size, _, cfg = load_inference_assets(args, cfg)
+    model.to(device).eval()
+    encoder.to(device).eval()
+    transform = build_transform(encoder, image_size)
+
+    if args.split == "validation":
+        info = load_split(
+            data_root / cfg.data.val_labels if cfg else data_root / "Validation_Labels.csv",
+            data_root / (cfg.data.val_dir if cfg else "Validation"),
+        )
+        image_ids = info.frame["image_id"].tolist()
+        paths = [info.image_dir / name for name in info.frame["image_filename"]]
+        references = info.frame["description"].tolist()
+    else:
+        test_dir = data_root / (cfg.data.test_dir if cfg else "Test")
+        paths = sorted(test_dir.glob("*.jpg"))
+        if not paths:
+            raise FileNotFoundError(f"No .jpg images found in {test_dir}")
+        image_ids = [path.stem for path in paths]
+        references = None
+
+    if args.limit is not None:
+        paths = paths[: args.limit]
+        image_ids = image_ids[: args.limit]
+        if references is not None:
+            references = references[: args.limit]
+
+    batch_size = max(1, int(args.batch_size))
+    descriptions: list[str] = []
+    generated_token_counts: list[int] = []
+    with torch.inference_mode():
+        for start in range(0, len(paths), batch_size):
+            chunk = paths[start : start + batch_size]
+            images = torch.stack(
+                [transform(Image.open(path).convert("RGB")) for path in chunk]
+            ).to(device)
+            feature_map = encoder(images)[-1]
+            features = feature_map.flatten(2).transpose(1, 2).float()
+            token_ids = model.generate(
+                features,
+                max_new_tokens=int(generation.get("max_new_tokens", 25)),
+                min_new_tokens=int(generation.get("min_new_tokens", 1)),
+                forbid_unk=bool(generation.get("forbid_unk", True)),
+            )
+            descriptions.extend(vocabulary.decode(ids) for ids in token_ids)
+            generated_token_counts.extend(len(ids) for ids in token_ids)
+            print(
+                f"\r  predicted {min(start + batch_size, len(paths)):>5}/{len(paths)} images",
+                end="",
+                flush=True,
+            )
+    print(flush=True)
+
+    output = Path(args.output) if args.output else Path(
+        "test_predictions.csv" if args.split == "test" else "val_predictions.csv"
+    )
+    expected = None if args.limit is not None else len(image_ids)
+    write_predictions_csv(output, image_ids, descriptions, expected_count=expected)
+
+    score = None
+    if args.split == "validation" and not args.no_score and references is not None:
+        evaluator = MiniLMEvaluator(
+            data_root / (cfg.eval.model_dir if cfg else "Text_Embedding_Model"),
+            device=device,
+            batch_size=cfg.eval.batch_size if cfg else 64,
+            max_length=cfg.eval.max_length if cfg else 64,
+        )
+        score = evaluator.score(descriptions, references)
+        print(f"[score] mean MiniLM cosine similarity (n={len(descriptions)}): {score:.6f}")
+
+    duration = time.perf_counter() - started
+    summary = {
+        "split": args.split,
+        "source": args.final_model or args.checkpoint,
+        "output": str(output),
+        "images": len(image_ids),
+        "mean_generated_tokens": round(
+            sum(generated_token_counts) / max(len(generated_token_counts), 1), 2
+        ),
+        "score": round(score, 6) if score is not None else None,
+        "device": str(device),
+        "seconds": round(duration, 1),
+        "duration": format_duration(duration),
+    }
+    print(json.dumps(summary, indent=2))
+    if args.json_out:
+        json_dump(args.json_out, summary)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

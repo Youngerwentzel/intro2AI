@@ -1,0 +1,67 @@
+# Experiment variant of configs/baseline.yaml — only one factor changes.
+# Owner: see README.md experiment table.  Output: runs/learning_rate_3e-4
+#
+# This file is the shared reference configuration.  Controlled experiments copy it
+# and change exactly one block (see configs/exp_*.yaml and README.md).
+name: learning_rate_3e-4
+output_dir: runs/learning_rate_3e-4
+
+# auto | mps | cuda | cpu.  "auto" prefers CUDA, then Apple MPS, then CPU.
+device: auto
+
+# Filled by --data-root / AIAA_DATA_ROOT, or auto-detected (see README).
+data_root: null
+
+data:
+  train_labels: Training_Labels.csv
+  val_labels: Validation_Labels.csv
+  train_dir: Training
+  val_dir: Validation
+  test_dir: Test
+  max_len: 36        # tokens including <BOS>/<EOS>; longest training caption is 33 tokens
+  min_freq: 2        # vocab = special tokens + words seen >= 2 times in training captions
+
+encoder:
+  name: tf_efficientnet_b0.in1k
+  pretrained: true
+  feature_mode: spatial   # [320, 7, 7] -> [49, 320] tokens per image
+  image_size: 224
+  batch_size: 64          # feature-cache extraction only
+  cache_dir: features
+  dtype: float16          # cache storage; batches are cast to float32 for training
+
+model:
+  encoder_dim: 320
+  d_model: 256
+  nhead: 4
+  num_layers: 2           # experiment B compares 1 vs 2
+  dim_feedforward: 512
+  dropout: 0.25
+  bridge: linear_ln_dropout  # baseline; experiment A compares "linear"
+  max_seq_len: 40
+  max_img_tokens: 196
+
+train:
+  batch_size: 64
+  epochs: 20
+  lr: 0.0003              # experiment C: lower learning rate (baseline uses 1e-3)
+  weight_decay: 0.05
+  grad_clip: 1.0
+  warmup_steps: 100
+  label_smoothing: 0.1
+  seed: 42
+  patience: 4
+  min_delta: 0.0001
+  val_every: 1
+  num_workers: 0
+
+generation:
+  strategy: greedy
+  max_new_tokens: 25
+  min_new_tokens: 1       # never emit an empty description
+  forbid_unk: true
+
+eval:
+  model_dir: Text_Embedding_Model
+  batch_size: 64
+  max_length: 64

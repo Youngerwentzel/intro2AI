@@ -1,0 +1,304 @@
+"""Trainable captioning model: visual bridge + Transformer decoder.
+
+The frozen CNN encoder runs offline (see ``caption.features``); this module maps
+its cached tokens to decoder memory and performs teacher-forced next-token
+prediction and greedy generation.
+
+Shapes
+------
+B batch, S visual positions (49 for EfficientNet-B0 at 224x224),
+C encoder channels (320), D model width (256), T tokens, V vocabulary size.
+"""
+
+from __future__ import annotations
+
+import torch
+from torch import nn
+
+from .data import BOS_ID, EOS_ID, PAD_ID, UNK_ID
+
+
+class VisualBridge(nn.Module):
+    """Project encoder tokens ``[B, S, C]`` to decoder width ``[B, S, D]``.
+
+    Two variants are supported so that experiment A only changes this module:
+    ``linear`` and ``linear_ln_dropout`` (baseline: Linear -> LayerNorm -> Dropout).
+    """
+
+    def __init__(self, encoder_dim: int, d_model: int, kind: str = "linear_ln_dropout", dropout: float = 0.1):
+        super().__init__()
+        if kind == "linear":
+            self.projection = nn.Linear(encoder_dim, d_model)
+        elif kind == "linear_ln_dropout":
+            self.projection = nn.Sequential(
+                nn.Linear(encoder_dim, d_model),
+                nn.LayerNorm(d_model),
+                nn.Dropout(dropout),
+            )
+        else:
+            raise ValueError(f"Unknown bridge kind {kind!r}")
+        self.encoder_dim = int(encoder_dim)
+        self.d_model = int(d_model)
+        self.kind = kind
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        if features.ndim != 3 or features.shape[-1] != self.encoder_dim:
+            raise ValueError(
+                f"Bridge expects [B, S, {self.encoder_dim}] features, "
+                f"got {tuple(features.shape)}"
+            )
+        return self.projection(features)
+
+
+class CaptionDecoder(nn.Module):
+    """Pre-LN Transformer decoder over token embeddings, cross-attending to visual memory."""
+
+    def __init__(
+        self,
+        vocab_size: int,
+        d_model: int = 256,
+        nhead: int = 4,
+        num_layers: int = 2,
+        dim_feedforward: int = 512,
+        dropout: float = 0.1,
+        max_seq_len: int = 40,
+        pad_idx: int = PAD_ID,
+    ):
+        super().__init__()
+        if d_model % nhead:
+            raise ValueError("d_model must be divisible by nhead")
+        self.d_model = d_model
+        self.max_seq_len = max_seq_len
+        self.pad_idx = pad_idx
+
+        self.token_embedding = nn.Embedding(vocab_size, d_model, padding_idx=pad_idx)
+        self.position_embedding = nn.Embedding(max_seq_len, d_model)
+        self.dropout = nn.Dropout(dropout)
+
+        layer = nn.TransformerDecoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=dim_feedforward,
+            dropout=dropout,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.transformer = nn.TransformerDecoder(layer, num_layers=num_layers)
+        self.output = nn.Linear(d_model, vocab_size)
+
+        self._reset_parameters(vocab_size, pad_idx)
+
+    def _reset_parameters(self, vocab_size: int, pad_idx: int) -> None:
+        for module in self.modules():
+            if isinstance(module, nn.Linear):
+                nn.init.xavier_uniform_(module.weight)
+                if module.bias is not None:
+                    nn.init.zeros_(module.bias)
+            elif isinstance(module, nn.Embedding):
+                nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            elif isinstance(module, nn.LayerNorm):
+                nn.init.ones_(module.weight)
+                nn.init.zeros_(module.bias)
+        with torch.no_grad():
+            self.token_embedding.weight[pad_idx].fill_(0.0)
+
+    def _causal_mask(self, length: int, device: torch.device) -> torch.Tensor:
+        # bool mask: True means "not allowed"; same dtype as the padding mask.
+        return torch.ones(length, length, dtype=torch.bool, device=device).triu(1)
+
+    def forward(self, memory: torch.Tensor, input_tokens: torch.Tensor) -> torch.Tensor:
+        if input_tokens.ndim != 2:
+            raise ValueError(f"input_tokens must be [B, T], got {tuple(input_tokens.shape)}")
+        batch, length = input_tokens.shape
+        if length > self.max_seq_len:
+            raise ValueError(
+                f"Sequence length {length} exceeds max_seq_len {self.max_seq_len}"
+            )
+        positions = torch.arange(length, device=input_tokens.device).unsqueeze(0)
+        target = self.dropout(
+            self.token_embedding(input_tokens) + self.position_embedding(positions)
+        )
+        padding_mask = input_tokens.eq(self.pad_idx)
+        hidden = self.transformer(
+            target,
+            memory,
+            tgt_mask=self._causal_mask(length, input_tokens.device),
+            tgt_key_padding_mask=padding_mask,
+        )
+        return self.output(hidden)
+
+
+class CaptionModel(nn.Module):
+    """Bridge + decoder with cached visual features as input."""
+
+    def __init__(
+        self,
+        vocab_size: int,
+        encoder_dim: int,
+        d_model: int = 256,
+        nhead: int = 4,
+        num_layers: int = 2,
+        dim_feedforward: int = 512,
+        dropout: float = 0.1,
+        bridge: str = "linear_ln_dropout",
+        max_seq_len: int = 40,
+        max_img_tokens: int = 196,
+        pad_idx: int = PAD_ID,
+    ):
+        super().__init__()
+        self.encoder_dim = int(encoder_dim)
+        self.d_model = int(d_model)
+        self.max_seq_len = int(max_seq_len)
+        self.pad_idx = int(pad_idx)
+        self.bridge = VisualBridge(encoder_dim, d_model, kind=bridge, dropout=dropout)
+        self.image_position_embedding = nn.Embedding(max_img_tokens, d_model)
+        nn.init.normal_(self.image_position_embedding.weight, mean=0.0, std=0.02)
+        self.decoder = CaptionDecoder(
+            vocab_size=vocab_size,
+            d_model=d_model,
+            nhead=nhead,
+            num_layers=num_layers,
+            dim_feedforward=dim_feedforward,
+            dropout=dropout,
+            max_seq_len=max_seq_len,
+            pad_idx=pad_idx,
+        )
+        # Make the architecture easy to reconstruct from a checkpoint.
+        self.architecture = {
+            "vocab_size": int(vocab_size),
+            "encoder_dim": int(encoder_dim),
+            "d_model": int(d_model),
+            "nhead": int(nhead),
+            "num_layers": int(num_layers),
+            "dim_feedforward": int(dim_feedforward),
+            "dropout": float(dropout),
+            "bridge": bridge,
+            "max_seq_len": int(max_seq_len),
+            "max_img_tokens": int(max_img_tokens),
+            "pad_idx": int(pad_idx),
+        }
+
+    # -- visual memory ------------------------------------------------------
+    def encode_visual(self, features: torch.Tensor) -> torch.Tensor:
+        """``[B, S, C]`` encoder tokens -> ``[B, S, D]`` cross-attention memory."""
+        if features.ndim != 3:
+            raise ValueError(f"Expected [B, S, C] features, got {tuple(features.shape)}")
+        positions = torch.arange(features.shape[1], device=features.device)
+        memory = self.bridge(features)
+        return memory + self.image_position_embedding(positions).unsqueeze(0)
+
+    # -- training / scoring forward ----------------------------------------
+    def forward(self, features: torch.Tensor, input_tokens: torch.Tensor) -> torch.Tensor:
+        return self.decoder(self.encode_visual(features), input_tokens)
+
+    # -- greedy generation --------------------------------------------------
+    @torch.no_grad()
+    def generate(
+        self,
+        features: torch.Tensor,
+        *,
+        bos_id: int = BOS_ID,
+        eos_id: int = EOS_ID,
+        pad_id: int = PAD_ID,
+        unk_id: int = UNK_ID,
+        max_new_tokens: int = 25,
+        min_new_tokens: int = 1,
+        forbid_unk: bool = True,
+    ) -> list[list[int]]:
+        """Greedy decode **without** reference prefixes; returns ids without BOS/EOS.
+
+        BOS/PAD are always forbidden, EOS is forbidden for the first
+        ``min_new_tokens`` steps and UNK is forbidden by default, so the output
+        is always a non-empty, printable description.
+        """
+        was_training = self.training
+        self.eval()
+        try:
+            memory = self.encode_visual(features)
+            batch = memory.shape[0]
+            device = memory.device
+            tokens = torch.full((batch, 1), bos_id, dtype=torch.long, device=device)
+            finished = torch.zeros(batch, dtype=torch.bool, device=device)
+            generated: list[list[int]] = [[] for _ in range(batch)]
+
+            for step in range(max_new_tokens):
+                length = tokens.shape[1]
+                positions = torch.arange(length, device=device).unsqueeze(0)
+                target = self.decoder.token_embedding(tokens) + self.decoder.position_embedding(positions)
+                hidden = self.decoder.transformer(
+                    target,
+                    memory,
+                    tgt_mask=self.decoder._causal_mask(length, device),
+                )
+                logits = self.decoder.output(hidden[:, -1, :]).clone()
+
+                logits[:, bos_id] = float("-inf")
+                logits[:, pad_id] = float("-inf")
+                if forbid_unk:
+                    logits[:, unk_id] = float("-inf")
+                if step < min_new_tokens:
+                    logits[:, eos_id] = float("-inf")
+
+                next_token = logits.argmax(dim=-1)
+                next_token = torch.where(
+                    finished,
+                    torch.full_like(next_token, eos_id),
+                    next_token,
+                )
+                tokens = torch.cat([tokens, next_token.unsqueeze(1)], dim=1)
+                finished = finished | next_token.eq(eos_id)
+
+                for row, token in enumerate(next_token.tolist()):
+                    if not finished[row] and token != eos_id:
+                        generated[row].append(token)
+                if finished.all():
+                    break
+
+            return generated
+        finally:
+            self.train(was_training)
+
+    # -- helpers ------------------------------------------------------------
+    def trainable_parameters(self):
+        return [parameter for parameter in self.parameters() if parameter.requires_grad]
+
+    def num_parameters(self) -> int:
+        return sum(parameter.numel() for parameter in self.parameters())
+
+    def config_dict(self) -> dict:
+        return dict(self.architecture)
+
+
+def build_model_from_architecture(architecture: dict, device: torch.device | str = "cpu") -> CaptionModel:
+    """Reconstruct a :class:`CaptionModel` from a saved architecture dict."""
+    model = CaptionModel(**architecture)
+    return model.to(device)
+
+
+def parameter_groups(model: nn.Module, weight_decay: float):
+    """No weight decay for biases, LayerNorm and embeddings (standard practice)."""
+    decay: list[nn.Parameter] = []
+    no_decay: list[nn.Parameter] = []
+    for name, parameter in model.named_parameters():
+        if not parameter.requires_grad:
+            continue
+        if parameter.ndim <= 1 or name.endswith(".bias") or "embedding" in name:
+            no_decay.append(parameter)
+        else:
+            decay.append(parameter)
+    return [
+        {"params": decay, "weight_decay": weight_decay},
+        {"params": no_decay, "weight_decay": 0.0},
+    ]
+
+
+def describe_model(model: CaptionModel) -> str:
+    total = model.num_parameters()
+    return (
+        f"bridge={model.architecture['bridge']} "
+        f"layers={model.architecture['num_layers']} "
+        f"d_model={model.architecture['d_model']} "
+        f"heads={model.architecture['nhead']} "
+        f"params={total / 1e6:.2f}M"
+    )
