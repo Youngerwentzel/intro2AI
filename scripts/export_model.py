@@ -99,7 +99,8 @@ def main() -> int:
         "vocabulary": checkpoint["vocabulary"],
         "generation": checkpoint["generation"],
         "metrics": {
-            "best_epoch": checkpoint.get("best_epoch"),
+            # Human-facing 1-based epoch, matching run_info.json and RESULTS.md.
+            "best_epoch": int(checkpoint.get("best_epoch", -1)) + 1,
             "best_score": checkpoint.get("best_score"),
         },
     }
