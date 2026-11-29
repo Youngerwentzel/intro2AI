@@ -29,7 +29,7 @@ See [RESULTS.md](RESULTS.md) for the learning curve and experiment table.
 ## Repository layout
 
 ```text
-caption-project/
+baseline/
 ├── configs/
 │   ├── baseline.yaml              # shared reference configuration
 │   ├── exp_bridge_linear.yaml     # experiment A: Linear vs Linear+LN+Dropout
@@ -71,7 +71,7 @@ repository.  Point the scripts at the instructor-provided `AIAA2205Project/` fol
 Tested with Python 3.14 on macOS (Apple M5, MPS); CPU and CUDA also work.
 
 ```bash
-cd caption-project
+cd baseline
 python3 -m venv .venv && source .venv/bin/activate   # optional
 python3 -m pip install -r requirements.txt
 python3 tests/self_test.py                            # fast offline checks

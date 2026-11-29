@@ -257,7 +257,7 @@ def load_feature_cache(path: str | Path, encoder_config: EncoderConfig | None = 
     payload = torch.load(path, map_location="cpu", weights_only=True)
     required = {"features", "image_ids", "meta"}
     if not required.issubset(payload):
-        raise ValueError(f"{path} is not a caption-project feature cache")
+        raise ValueError(f"{path} is not a caption feature cache")
     if encoder_config is not None:
         validate_cache_meta(payload["meta"], encoder_config)
     if not isinstance(payload["features"], torch.Tensor):

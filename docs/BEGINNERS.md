@@ -172,7 +172,7 @@ we select the checkpoint by MiniLM similarity, not by the last epoch.
 ## 6. What every folder and file is
 
 ```text
-caption-project/
+baseline/
 ├── README.md              project overview and commands
 ├── RESULTS.md             results tables (baseline + experiments A/B/C)
 ├── docs/
@@ -263,7 +263,7 @@ python3 scripts/train.py --config configs/baseline.yaml --data-root /path/to/AIA
 ## 8. The commands you will actually use
 
 ```bash
-cd /Users/youngerwentzel/intro2AI/caption-project
+cd /Users/youngerwentzel/intro2AI/baseline
 
 # show the saved baseline result in the terminal
 python3 scripts/show_results.py
