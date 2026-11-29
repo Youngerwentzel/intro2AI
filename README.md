@@ -21,6 +21,7 @@ Baseline validation score (2,500 images, mean MiniLM cosine similarity): **0.557
 > New to deep learning or to this project?  Read
 > [docs/BEGINNERS.md](docs/BEGINNERS.md) first — it explains CSVs, the encoder/bridge/
 > decoder, checkpoints, and every file in plain language.
+
 See [RESULTS.md](RESULTS.md) for the learning curve and experiment table.
 
 ---
@@ -72,8 +73,8 @@ Tested with Python 3.14 on macOS (Apple M5, MPS); CPU and CUDA also work.
 ```bash
 cd caption-project
 python3 -m venv .venv && source .venv/bin/activate   # optional
-python -m pip install -r requirements.txt
-python tests/self_test.py                            # fast offline checks
+python3 -m pip install -r requirements.txt
+python3 tests/self_test.py                            # fast offline checks
 ```
 
 ### Locating the course data
@@ -99,27 +100,27 @@ Run all commands from the repository root.
 export DATA_ROOT=/path/to/AIAA2205Project
 
 # 0) inspect the already-trained baseline (no data or GPU needed)
-python scripts/show_results.py
+python3 scripts/show_results.py
 
 #    verify the metric and the data wiring
-python tests/self_test.py --data-root "$DATA_ROOT" --with-minilm
+python3 tests/self_test.py --data-root "$DATA_ROOT" --with-minilm
 
 # 1) precompute frozen encoder features (~1 min on MPS, ~430 MB on disk)
-python scripts/prepare_features.py --config configs/baseline.yaml --data-root "$DATA_ROOT"
+python3 scripts/prepare_features.py --config configs/baseline.yaml --data-root "$DATA_ROOT"
 
 # 2) train the baseline (~20 s/epoch on MPS; writes runs/baseline/)
-python scripts/train.py --config configs/baseline.yaml --data-root "$DATA_ROOT"
+python3 scripts/train.py --config configs/baseline.yaml --data-root "$DATA_ROOT"
 
 # 3) rescore the best validation predictions independently
-python scripts/evaluate.py \
+python3 scripts/evaluate.py \
     --predictions runs/baseline/val_predictions/best.csv \
     --data-root "$DATA_ROOT"
 
 # 4) export a self-contained checkpoint (encoder + bridge + decoder)
-python scripts/export_model.py --checkpoint runs/baseline/checkpoints/best.pt
+python3 scripts/export_model.py --checkpoint runs/baseline/checkpoints/best.pt
 
 # 5) final Test inference (run only after the model/generation settings are frozen)
-python scripts/predict.py --final-model runs/baseline/model/final_model.pt \
+python3 scripts/predict.py --final-model runs/baseline/model/final_model.pt \
     --split test --data-root "$DATA_ROOT" --output test_predictions.csv
 ```
 
@@ -178,9 +179,9 @@ training/validation/inference.
 ### Command-line overrides
 
 ```bash
-python scripts/train.py --config configs/baseline.yaml \
+python3 scripts/train.py --config configs/baseline.yaml \
     --output-dir runs/my_try --epochs 12 --lr 5e-4 --batch-size 32 --device mps --seed 7
-python scripts/train.py --config configs/baseline.yaml \
+python3 scripts/train.py --config configs/baseline.yaml \
     --resume runs/my_try/checkpoints/latest.pt
 ```
 
@@ -203,9 +204,9 @@ optimizer, batch size, epochs, seed, validation procedure — stays fixed.
 | C | | `configs/exp_lr_3e-4.yaml` | `lr: 3e-4` | bridge + decoder |
 
 ```bash
-python scripts/train.py --config configs/exp_bridge_linear.yaml --data-root "$DATA_ROOT"
-python scripts/train.py --config configs/exp_decoder_1layer.yaml --data-root "$DATA_ROOT"
-python scripts/train.py --config configs/exp_lr_3e-4.yaml --data-root "$DATA_ROOT"
+python3 scripts/train.py --config configs/exp_bridge_linear.yaml --data-root "$DATA_ROOT"
+python3 scripts/train.py --config configs/exp_decoder_1layer.yaml --data-root "$DATA_ROOT"
+python3 scripts/train.py --config configs/exp_lr_3e-4.yaml --data-root "$DATA_ROOT"
 ```
 
 Rules for a fair comparison:
