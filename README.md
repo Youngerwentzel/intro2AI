@@ -17,6 +17,10 @@ Image 224×224
 
 Baseline validation score (2,500 images, mean MiniLM cosine similarity): **0.5572**
 (best epoch 15 of 19; see [RESULTS.md](RESULTS.md)).
+
+> New to deep learning or to this project?  Read
+> [docs/BEGINNERS.md](docs/BEGINNERS.md) first — it explains CSVs, the encoder/bridge/
+> decoder, checkpoints, and every file in plain language.
 See [RESULTS.md](RESULTS.md) for the learning curve and experiment table.
 
 ---
@@ -44,9 +48,12 @@ caption-project/
 │   ├── train.py                   # run one experiment
 │   ├── evaluate.py                # score a CSV with the course metric
 │   ├── predict.py                 # validation/test inference from a checkpoint
-│   └── export_model.py            # bundle encoder+bridge+decoder (< 200 MB)
+│   ├── export_model.py            # bundle encoder+bridge+decoder (< 200 MB)
+│   └── show_results.py            # print a saved run's score + examples
 ├── tests/self_test.py             # offline checks (optionally MiniLM/data)
-├── docs/SUBMISSION.md             # packaging checklist for the course ZIP
+├── docs/
+│   ├── BEGINNERS.md               # plain-language intro: CSV, model, files
+│   └── SUBMISSION.md              # packaging checklist for the course ZIP
 ├── features/                      # cached frozen-encoder features (gitignored)
 ├── runs/                          # one directory per experiment (gitignored)
 ├── requirements.txt
@@ -91,7 +98,10 @@ Run all commands from the repository root.
 ```bash
 export DATA_ROOT=/path/to/AIAA2205Project
 
-# 0) verify the metric and the data wiring
+# 0) inspect the already-trained baseline (no data or GPU needed)
+python scripts/show_results.py
+
+#    verify the metric and the data wiring
 python tests/self_test.py --data-root "$DATA_ROOT" --with-minilm
 
 # 1) precompute frozen encoder features (~1 min on MPS, ~430 MB on disk)
