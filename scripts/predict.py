@@ -53,7 +53,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--data-root", default=None, help="folder containing the course data")
     parser.add_argument("--output", default=None, help="output CSV path")
     parser.add_argument("--device", default="auto", help="auto|mps|cuda|cpu")
-    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--batch-size", type=int, default=None,
+                        help="images per forward pass (default: encoder.batch_size from the config)")
     parser.add_argument("--no-score", action="store_true", help="skip MiniLM scoring for validation")
     parser.add_argument("--limit", type=int, default=None, help="debug: only the first N images")
     parser.add_argument("--json-out", default=None)
@@ -113,6 +114,13 @@ def main() -> int:
     model.to(device).eval()
     encoder.to(device).eval()
     transform = build_transform(encoder, image_size)
+    # A 512px MaxViT cannot encode 64 images at once on a 16 GB MPS machine.
+    # Reuse the batch size recorded in the training config unless overridden.
+    if args.batch_size is None:
+        batch_size = int(cfg.encoder.batch_size) if cfg is not None else 8
+    else:
+        batch_size = int(args.batch_size)
+    print(f"[predict] encoder batch size = {batch_size}")
 
     if args.split == "validation":
         info = load_split(
@@ -136,7 +144,6 @@ def main() -> int:
         if references is not None:
             references = references[: args.limit]
 
-    batch_size = max(1, int(args.batch_size))
     descriptions: list[str] = []
     generated_token_counts: list[int] = []
     with torch.inference_mode():
