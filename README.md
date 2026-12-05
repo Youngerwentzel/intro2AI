@@ -22,9 +22,11 @@ Image 512×512
 
 | Model | Validation MiniLM (2,500 images) | R = (P−0.3)/0.7 | Prediction points |
 | --- | ---: | ---: | ---: |
-| **v2 MaxViT-T 512 (this branch)** | **0.612335** | **44.6%** | **12/15** |
+| **v2 ensemble: baseline + 3e-4 (0.4 / 0.6)** | **0.629206** | **47.0%** | **12/15** |
+| v2 ensemble, equal weights | 0.627110 | 46.7% | 12/15 |
+| v2 single, lr 3e-4 | 0.615066 | 45.0% | 12/15 |
+| v2 single baseline, lr 1e-3 | 0.612335 | 44.6% | 12/15 |
 | v1 EfficientNet-B0 | 0.557208 | 36.7% | 12/15 |
-| v1 B0, lr 3e-4 | 0.559249 | 37.0% | 12/15 |
 
 The next band (15/15) requires **P > 0.65**; v2 is close but not there yet.  The report
 and notebook are 21 of the 36 points, so keep those in proportion.
@@ -53,6 +55,7 @@ baseline/
 │   ├── data.py                    # labels, tokenizer, vocabulary, dataset
 │   ├── features.py                # frozen encoder, preprocessing, feature cache
 │   ├── model.py                   # bridge, decoder, greedy generation
+│   ├── ensemble.py                # output-level ensemble generation
 │   ├── evaluator.py               # frozen MiniLM metric (course evaluation)
 │   ├── pipeline.py                # feature loading, checkpoints, prediction I/O
 │   ├── train.py                   # epoch loop, validation, early stopping
@@ -63,6 +66,7 @@ baseline/
 │   ├── evaluate.py                # score a CSV with the course metric
 │   ├── predict.py                 # validation/test inference from a checkpoint
 │   ├── export_model.py            # bundle encoder+bridge+decoder (< 200 MB)
+│   ├── export_ensemble.py         # bundle one encoder + several decoders (< 200 MB)
 │   └── show_results.py            # print a saved run's score + examples
 ├── tests/self_test.py             # offline checks (optionally MiniLM/data)
 ├── docs/
@@ -135,9 +139,15 @@ python3 scripts/evaluate.py \
 python3 scripts/export_model.py \
     --checkpoint runs/my_maxvit_baseline/checkpoints/best.pt
 
-# 5) final Test inference (run only after the model/generation settings are frozen)
+# 5) optional: build the ensemble (highest validation score)
+python3 scripts/export_ensemble.py \
+    --checkpoint-a runs/maxvit_tiny_512/checkpoints/best.pt \
+    --checkpoint-b runs/learning_rate_3e-4_maxvit/checkpoints/best.pt \
+    --weights 0.4,0.6
+
+# 6) final Test inference (run only after the model/generation settings are frozen)
 python3 scripts/predict.py \
-    --final-model runs/my_maxvit_baseline/model/final_model.pt \
+    --final-model runs/maxvit_ensemble/model/final_model.pt \
     --split test --data-root "$DATA_ROOT" --output test_predictions.csv
 ```
 
@@ -255,6 +265,55 @@ The v1 EfficientNet-B0 experiment configs and their results are under
 
 ---
 
+## Ensemble — highest validation score
+
+The best result on validation is an **output-level ensemble** of the 1e-3 baseline and
+the 3e-4 model.  Both use the same frozen MaxViT encoder; only their bridge/decoder
+weights differ.  At each generation step the two next-token logit vectors are averaged
+(with weights) and the argmax is chosen.  This is **not** weight splicing: each member
+is a complete, separately trained model.
+
+| Ensemble | Validation MiniLM |
+| --- | ---: |
+| baseline + 3e-4, weights 0.4 / 0.6 | **0.629206** |
+| baseline + 3e-4, equal weights | 0.627110 |
+
+The weighted result is +0.0141 over the best single model.  A paired bootstrap over the
+2,500 images gives a 95% CI of **+0.0066 … +0.0178** (equal-weight ensemble vs 3e-4),
+so the gain is real.  The weights were selected on validation; equal weights are the
+more conservative choice.
+
+Build the single-file ensemble (one shared encoder + two decoders):
+
+```bash
+python3 scripts/export_ensemble.py \
+  --checkpoint-a runs/maxvit_tiny_512/checkpoints/best.pt \
+  --checkpoint-b runs/learning_rate_3e-4_maxvit/checkpoints/best.pt \
+  --weights 0.4,0.6
+```
+
+Output: `runs/maxvit_ensemble/model/final_model.pt`, **141,696,735 bytes (141.7 MB /
+135.1 MiB)** — under the 200 MB course limit.  It is over GitHub's 100 MB normal-file
+limit, so share it via a Release asset or Drive, not git.
+
+Run it exactly like a normal single model:
+
+```bash
+python3 scripts/predict.py \
+  --final-model runs/maxvit_ensemble/model/final_model.pt \
+  --split validation --data-root "$DATA_ROOT"
+
+python3 scripts/predict.py \
+  --final-model runs/maxvit_ensemble/model/final_model.pt \
+  --split test --data-root "$DATA_ROOT" --output test_predictions.csv
+```
+
+The exported file was verified end-to-end: it reproduces **0.629206** on all 2,500
+validation images.  Inference takes about 3m 17s for the validation split on this M5
+(encoder batch 8; two decoders per step).
+
+---
+
 ## Run directory
 
 ```text
@@ -315,7 +374,9 @@ See [RESULTS.md](RESULTS.md) for the full per-epoch table and the comparison tab
 
 | Run | Encoder | Best epoch | Val MiniLM | Runtime | Best checkpoint | Final model |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| **v2 baseline** | MaxViT-T 512 | 19 / 20 | **0.6123** | 10m 28s | 9.7 MB | 131.6 MB |
+| **v2 ensemble** | MaxViT-T 512 + 2 decoders | — | **0.6292** | — | — | **141.7 MB** |
+| v2 single, lr 3e-4 | MaxViT-T 512 | 20 / 20 | 0.6151 | 10m 50s | 9.7 MB | 131.6 MB |
+| v2 baseline | MaxViT-T 512 | 19 / 20 | 0.6123 | 10m 28s | 9.7 MB | 131.6 MB |
 | v1 baseline | EfficientNet-B0 | 15 / 19 | 0.5572 | 6m 23s | 9.4 MB | 23.4 MB |
 | v1 experiment C | EfficientNet-B0, lr 3e-4 | 20 / 20 | 0.5592 | 6m 30s | 9.4 MB | 23.4 MB |
 

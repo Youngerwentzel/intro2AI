@@ -257,7 +257,7 @@ python3 scripts/train.py --config configs/baseline.yaml \
    `val_predictions/best.csv`, `samples_best.json`, `run_info.json`.
 
 `scripts/export_model.py` then bundles the frozen encoder, bridge and decoder into one
-`final_model.pt` (131.6 MB, under the 200 MB course limit).
+`final_model.pt` (131.6 MB for a single model; the two-model ensemble is 141.7 MB; both under the 200 MB course limit).
 
 ---
 
@@ -308,6 +308,7 @@ python3 scripts/show_results.py --run runs/my_maxvit_run
 | **Inference** | Running a trained model to produce captions (no weight updates). |
 | **Greedy decoding** | Always pick the single most likely next word. |
 | **MiniLM** | Frozen sentence-embedding model used only for scoring. |
+| **Ensemble** | Average the next-word probabilities of several complete models; no weights are spliced. |
 | **Cosine similarity** | Similarity of two vectors: 0 unrelated, 1 identical direction. |
 
 If something here is still unclear, open an issue or ask — the goal is that every group

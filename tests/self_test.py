@@ -32,6 +32,7 @@ from caption.data import (  # noqa: E402
     CaptionVocabulary,
     load_split,
 )
+from caption.ensemble import generate_ensemble  # noqa: E402
 from caption.evaluator import MiniLMEvaluator  # noqa: E402
 from caption.model import CaptionModel  # noqa: E402
 from caption.pipeline import (  # noqa: E402
@@ -95,6 +96,33 @@ def check_model(vocab_size: int = 25) -> None:
         assert ids, "greedy generation must not be empty"
         assert all(token not in (BOS_ID, PAD_ID, EOS_ID, 3) for token in ids)
     print("[ok] model forward shape/finite + greedy generation is non-empty")
+
+
+def check_ensemble(vocab_size: int = 25) -> None:
+    torch.manual_seed(0)
+    models = []
+    for seed in (0, 1):
+        torch.manual_seed(seed)
+        models.append(
+            CaptionModel(
+                vocab_size=vocab_size,
+                encoder_dim=8,
+                d_model=32,
+                nhead=2,
+                num_layers=1,
+                dim_feedforward=64,
+                dropout=0.0,
+                max_seq_len=16,
+                max_img_tokens=16,
+            )
+        )
+    features = torch.randn(3, 9, 8)
+    generated = generate_ensemble(models, [0.5, 0.5], features, max_new_tokens=6)
+    assert len(generated) == 3
+    for ids in generated:
+        assert ids
+        assert all(token not in (BOS_ID, PAD_ID, EOS_ID, 3) for token in ids)
+    print("[ok] two-model ensemble generation is non-empty and special-token free")
 
 
 def check_checkpoint(vocab: CaptionVocabulary) -> None:
@@ -204,6 +232,7 @@ def main() -> int:
     check_config()
     vocab = check_vocabulary()
     check_model()
+    check_ensemble()
     check_checkpoint(vocab)
     check_prediction_csv()
     if args.data_root or args.with_minilm:

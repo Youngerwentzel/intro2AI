@@ -22,11 +22,15 @@ python3 scripts/evaluate.py \
 | **v2 baseline** | shared | — (frozen MaxViT-T 512, Linear+LN+Dropout bridge, 2-layer decoder, lr 1e-3) | 19 / 20 | **0.612335** | 10m 28s | 9.7 MB | `runs/maxvit_tiny_512` |
 | v2 bridge_linear |  | bridge `linear` (no LayerNorm/dropout) | — | — | — | — | `runs/bridge_linear_maxvit` |
 | v2 decoder_1layer |  | 1 decoder layer | — | — | — | — | `runs/decoder_1layer_maxvit` |
-| v2 learning_rate_3e-4 |  | lr `3e-4` instead of `1e-3` | — | — | — | — | `runs/learning_rate_3e-4_maxvit` |
+| v2 learning_rate_3e-4 | C | lr `3e-4` instead of `1e-3` | 20 / 20 | **0.615066** | 10m 50s | 9.7 MB | `runs/learning_rate_3e-4_maxvit` |
+| **v2 ensemble** | shared | 0.4 × baseline + 0.6 × 3e-4 logit average | — | **0.629206** | — | **141.7 MB final** | `runs/maxvit_ensemble` |
 
-The v2 final model (`runs/maxvit_tiny_512/model/final_model.pt`) is **131,611,077 bytes
-(125.5 MiB)**, under the 200,000,000-byte course limit.  Validation inference uses
-encoder batch size 8; `predict.py` reads that from the checkpoint config.
+The v2 single-model final checkpoint (`runs/maxvit_tiny_512/model/final_model.pt`) is
+**131,611,077 bytes (125.5 MiB)**.  The ensemble final checkpoint
+(`runs/maxvit_ensemble/model/final_model.pt`) is **141,696,735 bytes (141.7 MB / 135.1
+MiB)**, also under 200,000,000 bytes.  It stores one shared MaxViT encoder plus two
+bridge/decoder heads.  Validation inference uses encoder batch size 8; `predict.py`
+reads that from the config.
 
 ### v1 — EfficientNet-B0 encoder (historical, kept for comparison)
 
@@ -87,17 +91,47 @@ Observations for the report:
 
 With Q ≈ 0.3:
 
-| Quantity | Value |
-| --- | ---: |
-| P (v2 validation) | 0.612335 |
-| R = (P−0.3)/0.7 | **44.6%** |
-| Prediction points (30% < R ≤ 50%) | **12 / 15** |
-| P needed for 15/15 (R > 50%) | **0.65** |
-| P needed to stay above 10/15 (R > 30%) | 0.51 |
+| Quantity | Baseline | 3e-4 single | Ensemble |
+| --- | ---: | ---: | ---: |
+| P (v2 validation) | 0.612335 | 0.615066 | **0.629206** |
+| R = (P−0.3)/0.7 | 44.6% | 45.0% | **47.0%** |
+| Prediction points | 12/15 | 12/15 | **12/15** |
+| P needed for 15/15 (R > 50%) | 0.65 | 0.65 | 0.65 |
+| P needed to stay above 10/15 (R > 30%) | 0.51 | 0.51 | 0.51 |
 
-The v2 model has a comfortable margin above the 10-point boundary and is 0.038 below
+The ensemble has a comfortable margin above the 10-point boundary and is 0.021 below
 the 15-point boundary.  The hidden Test score may differ; treat these as validation
 estimates.
+
+## v2 ensemble — highest validation score
+
+The two best single models share the same frozen MaxViT encoder and vocabulary, but
+have different bridge/decoder weights:
+
+| Member | Validation MiniLM |
+| --- | ---: |
+| v2 baseline (1e-3) | 0.612335 |
+| v2 3e-4 | 0.615066 |
+
+At generation time, each member produces a next-token logit vector; the vectors are
+weighted, averaged, and argmax-decoded.  This is an **output-level ensemble**, not a
+weight splice: each member is a complete model.
+
+| Ensemble | Validation MiniLM | Final model |
+| --- | ---: | ---: |
+| weights 0.4 / 0.6 | **0.629206** | 141,696,735 bytes |
+| equal weights | 0.627110 | (same structure) |
+
+The weighted gain over the best single model is **+0.0141**.  A paired bootstrap over
+the 2,500 images (equal-weight ensemble vs 3e-4) gives a 95% CI of
+**[+0.0066, +0.0178]**, paired t = 4.34, with the ensemble winning 36.0% of images,
+tying 35.5%, and losing 28.5%.  The 0.4/0.6 weights were selected on validation; the
+equal-weight result is the more conservative estimate.
+
+The exported ensemble was verified end-to-end: `predict.py --final-model
+runs/maxvit_ensemble/model/final_model.pt` reproduces **0.629206** on all 2,500
+validation images.  It uses one encoder and two decoders, about 3m 17s for validation
+inference.
 
 ## v2 qualitative examples
 
@@ -137,6 +171,14 @@ reliably improve the B0 model, while changing the encoder did.
 
 ## Notes for the next experiments
 
+- **A (bridge):** the committed `bridge: linear` configuration was reproduced locally
+  and scored only **0.517359** (best epoch 20), with training loss still ~2.09 — it is
+  underfitting badly.  The reported teammate result of ~0.62 therefore cannot be this
+  exact config; ask A for the `bridge:` line, `config.json`, and `run_info.json`.  If A
+  used **Linear+LayerNorm without dropout**, that is a different bridge variant and
+  should be tested explicitly.
+- **B (decoder depth):** the one-layer config (`configs/exp_decoder_1layer.yaml`) has
+  not been run yet.  Compare against 0.612335 on the same feature cache.
 - Run the v2 A/B/C configs on the same MaxViT feature cache and compare against
   0.612335.
 - If two v2 changes both help, test them jointly in a new run; do not splice weights

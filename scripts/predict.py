@@ -10,6 +10,10 @@ Examples
     # Final Test predictions from the exported model (no encoder download needed)
     python scripts/predict.py --final-model runs/maxvit_tiny_512/model/final_model.pt \
         --split test --data-root /path/to/AIAA2205Project --output test_predictions.csv
+
+    # An exported ensemble (one shared encoder + several decoders) works the same way
+    python scripts/predict.py --final-model runs/maxvit_ensemble/model/final_model.pt \
+        --split validation --data-root /path/to/AIAA2205Project
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ if str(ROOT) not in sys.path:
 
 from caption.config import ExperimentConfig, resolve_data_root  # noqa: E402
 from caption.data import CaptionVocabulary, load_split  # noqa: E402
+from caption.ensemble import generate_ensemble  # noqa: E402
 from caption.evaluator import MiniLMEvaluator  # noqa: E402
 from caption.features import (  # noqa: E402
     build_encoder,
@@ -62,13 +67,28 @@ def parse_args() -> argparse.Namespace:
 
 
 def load_inference_assets(args, cfg: ExperimentConfig | None):
-    """Return (model, vocabulary, generation, encoder, image_size, expected_hash)."""
+    """Return models, weights, vocabulary, generation, encoder, image size, hash, config."""
     if args.final_model:
         payload = torch.load(args.final_model, map_location="cpu", weights_only=False)
-        if payload.get("format") != "caption-final-v1":
-            raise ValueError(f"{args.final_model} is not a caption-final-v1 model")
-        model = build_model_from_architecture(payload["architecture"])
-        model.load_state_dict(payload["model_state"], strict=True)
+        fmt = payload.get("format")
+        if fmt == "caption-ensemble-v1":
+            architecture = payload["architecture"]
+            models = []
+            for state in payload["model_states"]:
+                member = build_model_from_architecture(architecture)
+                member.load_state_dict(state, strict=True)
+                models.append(member)
+            weights = [float(weight) for weight in payload["ensemble_weights"]]
+            if len(models) != len(weights):
+                raise ValueError("Ensemble model/weight count mismatch")
+        elif fmt == "caption-final-v1":
+            model = build_model_from_architecture(payload["architecture"])
+            model.load_state_dict(payload["model_state"], strict=True)
+            models = [model]
+            weights = [1.0]
+        else:
+            raise ValueError(f"{args.final_model} is not a supported final model format")
+
         vocabulary = CaptionVocabulary.from_dict(payload["vocabulary"])
         encoder_name = payload["encoder_name"]
         image_size = int(payload.get("image_size", 224))
@@ -78,7 +98,7 @@ def load_inference_assets(args, cfg: ExperimentConfig | None):
         if expected_hash and encoder_state_sha256(encoder) != expected_hash:
             raise ValueError("Encoder weights in final_model.pt do not match their recorded hash")
         generation = payload["generation"]
-        return model, vocabulary, generation, encoder, image_size, expected_hash, cfg
+        return models, weights, vocabulary, generation, encoder, image_size, expected_hash, cfg
 
     checkpoint = load_checkpoint(args.checkpoint, map_location="cpu")
     cfg = ExperimentConfig.from_dict(checkpoint["config"])
@@ -94,7 +114,7 @@ def load_inference_assets(args, cfg: ExperimentConfig | None):
             "timm weights cache."
         )
     generation = checkpoint["generation"]
-    return model, vocabulary, generation, encoder, int(cfg.encoder.image_size), expected_hash, cfg
+    return [model], [1.0], vocabulary, generation, encoder, int(cfg.encoder.image_size), expected_hash, cfg
 
 
 def main() -> int:
@@ -110,8 +130,9 @@ def main() -> int:
     data_root = resolve_data_root(args.data_root, cfg.data_root if cfg else None, repo_root=ROOT)
     print(f"[predict] data root={data_root}")
 
-    model, vocabulary, generation, encoder, image_size, _, cfg = load_inference_assets(args, cfg)
-    model.to(device).eval()
+    models, weights, vocabulary, generation, encoder, image_size, _, cfg = load_inference_assets(args, cfg)
+    for model in models:
+        model.to(device).eval()
     encoder.to(device).eval()
     transform = build_transform(encoder, image_size)
     # A 512px MaxViT cannot encode 64 images at once on a 16 GB MPS machine.
@@ -154,12 +175,15 @@ def main() -> int:
             ).to(device)
             feature_map = encoder(images)[-1]
             features = feature_map.flatten(2).transpose(1, 2).float()
-            token_ids = model.generate(
-                features,
-                max_new_tokens=int(generation.get("max_new_tokens", 25)),
-                min_new_tokens=int(generation.get("min_new_tokens", 1)),
-                forbid_unk=bool(generation.get("forbid_unk", True)),
-            )
+            generate_kwargs = {
+                "max_new_tokens": int(generation.get("max_new_tokens", 25)),
+                "min_new_tokens": int(generation.get("min_new_tokens", 1)),
+                "forbid_unk": bool(generation.get("forbid_unk", True)),
+            }
+            if len(models) == 1:
+                token_ids = models[0].generate(features, **generate_kwargs)
+            else:
+                token_ids = generate_ensemble(models, weights, features, **generate_kwargs)
             descriptions.extend(vocabulary.decode(ids) for ids in token_ids)
             generated_token_counts.extend(len(ids) for ids in token_ids)
             print(
