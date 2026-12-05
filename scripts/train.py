@@ -3,11 +3,11 @@
 
 Examples
 --------
-    # Baseline (writes runs/baseline)
+    # v2 baseline (writes runs/maxvit_tiny_512; use --output-dir for a fresh copy)
     python scripts/train.py --config configs/baseline.yaml --data-root /path/to/AIAA2205Project
 
     # Continue an interrupted run
-    python scripts/train.py --config configs/baseline.yaml --resume runs/baseline/checkpoints/latest.pt
+    python scripts/train.py --config configs/baseline.yaml --resume runs/maxvit_tiny_512/checkpoints/latest.pt
 
 The course Test split is never read by this script.
 """

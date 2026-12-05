@@ -8,7 +8,7 @@ self-contained file, reloads it, and checks its size.
 
 Example
 -------
-    python scripts/export_model.py --checkpoint runs/baseline/checkpoints/best.pt
+    python scripts/export_model.py --checkpoint runs/maxvit_tiny_512/checkpoints/best.pt
 """
 
 from __future__ import annotations

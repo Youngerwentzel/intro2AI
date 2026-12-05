@@ -1,13 +1,13 @@
 """Trainable captioning model: visual bridge + Transformer decoder.
 
-The frozen CNN encoder runs offline (see ``caption.features``); this module maps
+The frozen image encoder runs offline (see ``caption.features``); this module maps
 its cached tokens to decoder memory and performs teacher-forced next-token
 prediction and greedy generation.
 
 Shapes
 ------
-B batch, S visual positions (49 for EfficientNet-B0 at 224x224),
-C encoder channels (320), D model width (256), T tokens, V vocabulary size.
+B batch, S visual positions (256 for MaxViT-T at 512x512; 49 for legacy B0),
+C encoder channels (512), D model width (256), T tokens, V vocabulary size.
 """
 
 from __future__ import annotations

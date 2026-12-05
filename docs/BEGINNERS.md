@@ -71,7 +71,7 @@ format: one row per test image, columns `image_id,description`, no extra columns
 | `.pt` | A PyTorch **checkpoint**: a binary file with model weights (the learned numbers), plus settings and vocabulary. |
 | `.json` | Structured text data (like a small dictionary). |
 | `.jsonl` | One JSON object per line — used for the per-epoch training log. |
-| `.png` | Image.  `learning_curve.png` is a plot of training. |
+| `.png` | Image.  `docs/images/maxvit_learning_curve.png` is a plot of training. |
 
 A **model** is just a very large collection of numbers ("weights") plus code that says
 how to combine them.  Training adjusts those numbers; a `.pt` file stores them.
@@ -82,20 +82,20 @@ how to combine them.  Training adjusts those numbers; a `.pt` file stores them.
 
 Think of three workers:
 
-1. **Encoder = the eyes.**  A pretrained image network (EfficientNet-B0) looks at the
-   224×224 photo and produces a 7×7 grid of feature vectors.  Each vector has 320
+1. **Encoder = the eyes.**  A pretrained image network (MaxViT-T 512) looks at the
+   512×512 photo and produces a 16×16 grid of feature vectors.  Each vector has 512
    numbers describing what is in that part of the image.  Flattened, this is
-   **49 tokens × 320 numbers**.  The encoder is **frozen**: its weights came from
-   ImageNet pretraining and are never changed by us.
+   **256 tokens × 512 numbers**.  The encoder is **frozen**: its weights came from
+   ImageNet-1k pretraining and are never changed by us.
 2. **Bridge = the translator.**  A small trainable network (Linear → LayerNorm →
-   Dropout) converts each 320-number vector into a 256-number vector that the decoder
-   understands.  Result: **49 × 256**.
+   Dropout) converts each 512-number vector into a 256-number vector that the decoder
+   understands.  Result: **256 × 256**.
 3. **Decoder = the writer.**  A Transformer (2 layers, 4 attention heads) looks at the
-   49 image vectors and at the words written so far, then predicts the next word.  It
+   256 image vectors and at the words written so far, then predicts the next word.  It
    starts with a special `<BOS>` ("beginning of sentence"), writes one word at a time,
    and stops at `<EOS>` ("end of sentence").
 
-The bridge and decoder are the **trainable** parts — about 2.45 million numbers.  They
+The bridge and decoder are the **trainable** parts — about 2.52 million numbers.  They
 are trained together, from scratch, using only the 12,000 course training captions.
 
 ### Words become numbers
@@ -124,8 +124,8 @@ For every batch of images and their real captions:
 4. Backpropagation computes how to nudge the bridge/decoder weights.
 5. The optimizer (AdamW) nudges them a tiny amount.
 
-This repeats for all 12,000 images = one **epoch** (375 batches of 32, or 188 batches
-with our baseline batch size of 64).  Training for 20 epochs means the model sees the
+This repeats for all 12,000 images = one **epoch** (375 batches of 32 with the
+baseline feature batch size).  Training for 20 epochs means the model sees the
 training set 20 times.  We stop early if validation stops improving.
 
 ### How generation works
@@ -159,10 +159,10 @@ From `python3 scripts/show_results.py`:
 | Best epoch | epoch with the highest validation MiniLM | — |
 | Parameters | number of trainable numbers | not a quality measure |
 
-The baseline reached **0.557208** at epoch 15.  The provided example predictions score
-**0.512660**, so the baseline is better than that example.  A perfect model would score
-1.0, but different valid sentences rarely reach 1.0; 0.55 is a reasonable first
-baseline for this task.
+The v2 baseline reached **0.612335** at epoch 19.  The v1 EfficientNet-B0 baseline
+reached 0.557208, and the provided example predictions score **0.512660**, so both are
+better than the example.  A perfect model would score 1.0, but different valid
+sentences rarely reach 1.0; 0.61 is a strong result for this task.
 
 The validation loss can start rising while the MiniLM score still improves, which is why
 we select the checkpoint by MiniLM similarity, not by the last epoch.
@@ -183,11 +183,12 @@ baseline/
 │   ├── baseline.yaml      all baseline settings (the reference run)
 │   ├── exp_bridge_linear.yaml
 │   ├── exp_decoder_1layer.yaml
-│   └── exp_lr_3e-4.yaml
+│   ├── exp_lr_3e-4.yaml
+│   └── legacy_b0/         v1 EfficientNet-B0 configs (historical)
 ├── caption/               the reusable Python package
 │   ├── config.py          reads YAML, finds the data folder
 │   ├── data.py            CSV loading, tokenizer, vocabulary, dataset
-│   ├── features.py        frozen EfficientNet + feature cache
+│   ├── features.py        frozen MaxViT + feature cache
 │   ├── model.py           bridge, Transformer decoder, greedy generation
 │   ├── evaluator.py       frozen MiniLM metric
 │   ├── pipeline.py        checkpoint save/load, prediction CSV writing
@@ -217,7 +218,7 @@ AIAA2205Project/
 └── Text_Embedding_Model/       frozen MiniLM used for scoring
 ```
 
-### Inside `runs/baseline/` (the baseline output)
+### Inside `runs/maxvit_tiny_512/` (the v2 baseline output)
 
 | File | What it is |
 | --- | --- |
@@ -226,22 +227,22 @@ AIAA2205Project/
 | `metrics.jsonl` | one line per epoch: losses, validation score, time |
 | `run_info.json` | summary: versions, git commit, best score, feature hashes |
 | `samples_best.json` | example captions, including the hardest cases |
-| `learning_curve.png` | the plot shown in RESULTS.md |
 | `checkpoints/latest.pt` | model + optimizer + RNG state, for resuming |
 | `checkpoints/best.pt` | weights of the best validation epoch |
 | `val_predictions/best.csv` | generated validation captions (2,500 rows) |
 | `model/final_model.pt` | encoder + bridge + decoder bundled, for submission/inference |
 
-`features/` holds the precomputed encoder outputs (`[12000, 49, 320]` for training and
-`[2500, 49, 320]` for validation, stored as float16).  They are about 434 MB, so they are
-not uploaded to GitHub; the script can rebuild them in about a minute.
+`features/` holds the precomputed encoder outputs (`[12000, 256, 512]` for training and
+`[2500, 256, 512]` for validation, stored as float16).  They are about 3.8 GB, so they are
+not uploaded to GitHub; the script can rebuild them in a few minutes.
 
 ---
 
 ## 7. What happens when you run training
 
 ```bash
-python3 scripts/train.py --config configs/baseline.yaml --data-root /path/to/AIAA2205Project
+python3 scripts/train.py --config configs/baseline.yaml \
+  --data-root /path/to/AIAA2205Project --output-dir runs/my_maxvit_run
 ```
 
 1. Read the two label CSVs and check every image file exists.
@@ -256,7 +257,7 @@ python3 scripts/train.py --config configs/baseline.yaml --data-root /path/to/AIA
    `val_predictions/best.csv`, `samples_best.json`, `run_info.json`.
 
 `scripts/export_model.py` then bundles the frozen encoder, bridge and decoder into one
-`final_model.pt` (23.4 MB, under the 200 MB course limit).
+`final_model.pt` (131.6 MB, under the 200 MB course limit).
 
 ---
 
@@ -268,25 +269,22 @@ cd /Users/youngerwentzel/intro2AI/baseline
 # show the saved baseline result in the terminal
 python3 scripts/show_results.py
 
-# open the learning-curve image
-open runs/baseline/learning_curve.png
-
 # open the validation predictions as a spreadsheet
-open runs/baseline/val_predictions/best.csv
+open runs/maxvit_tiny_512/val_predictions/best.csv
 
 # independently re-score the saved predictions
 python3 scripts/evaluate.py \
-    --predictions runs/baseline/val_predictions/best.csv \
+    --predictions runs/maxvit_tiny_512/val_predictions/best.csv \
     --data-root /Users/youngerwentzel/intro2AI/intro2AI/AIAA2205Project
 
-# train a fresh copy into a new folder (takes ~6 minutes, reuses cached features)
+# train a fresh copy into a new folder (takes ~10–11 minutes, reuses cached features)
 python3 scripts/train.py \
     --config configs/baseline.yaml \
     --data-root /Users/youngerwentzel/intro2AI/intro2AI/AIAA2205Project \
-    --output-dir runs/my_first_run
+    --output-dir runs/my_maxvit_run
 
 # summarise your own run
-python3 scripts/show_results.py --run runs/my_first_run
+python3 scripts/show_results.py --run runs/my_maxvit_run
 ```
 
 ---
@@ -304,7 +302,7 @@ python3 scripts/show_results.py --run runs/my_first_run
 | **Token** | A word/punctuation piece stored as an integer ID. |
 | **Vocabulary** | The fixed list of all known tokens and their IDs. |
 | **Epoch** | One full pass over the training set. |
-| **Batch** | A small group of images processed together (64 here). |
+| **Batch** | A small group of images processed together (32 cached-feature samples; 8 images for the 512 px encoder). |
 | **Loss** | A number measuring how wrong the predictions are; training tries to lower it. |
 | **Checkpoint** | A saved `.pt` file with model weights and metadata. |
 | **Inference** | Running a trained model to produce captions (no weight updates). |

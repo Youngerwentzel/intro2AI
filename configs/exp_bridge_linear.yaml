@@ -1,10 +1,7 @@
-# Experiment variant of configs/baseline.yaml — only one factor changes.
-# Owner: see README.md experiment table.  Output: runs/bridge_linear
-#
-# This file is the shared reference configuration.  Controlled experiments copy it
-# and change exactly one block (see configs/exp_*.yaml and README.md).
-name: bridge_linear
-output_dir: runs/bridge_linear
+# Experiment A (v2): Linear vs Linear+LayerNorm+Dropout bridge, MaxViT-T 512 encoder.
+# Only the bridge changes vs configs/baseline.yaml.
+name: bridge_linear_maxvit
+output_dir: runs/bridge_linear_maxvit
 
 # auto | mps | cuda | cpu.  "auto" prefers CUDA, then Apple MPS, then CPU.
 device: auto
@@ -22,16 +19,16 @@ data:
   min_freq: 2        # vocab = special tokens + words seen >= 2 times in training captions
 
 encoder:
-  name: tf_efficientnet_b0.in1k
+  name: maxvit_tiny_tf_512.in1k
   pretrained: true
-  feature_mode: spatial   # [320, 7, 7] -> [49, 320] tokens per image
-  image_size: 224
-  batch_size: 64          # feature-cache extraction only
+  feature_mode: spatial   # [512, 16, 16] -> [256, 512] tokens per image
+  image_size: 512
+  batch_size: 8           # feature-cache extraction only (512px is memory heavy)
   cache_dir: features
   dtype: float16          # cache storage; batches are cast to float32 for training
 
 model:
-  encoder_dim: 320
+  encoder_dim: 512
   d_model: 256
   nhead: 4
   num_layers: 2           # experiment B compares 1 vs 2
@@ -39,10 +36,10 @@ model:
   dropout: 0.25
   bridge: linear  # experiment A: plain Linear bridge (baseline uses linear_ln_dropout)
   max_seq_len: 40
-  max_img_tokens: 196
+  max_img_tokens: 256    # 16×16 tokens for 512px input
 
 train:
-  batch_size: 64
+  batch_size: 32
   epochs: 20
   lr: 0.001               # experiment C compares 3e-4
   weight_decay: 0.05

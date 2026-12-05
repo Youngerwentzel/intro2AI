@@ -42,14 +42,14 @@ class DataConfig:
 class EncoderConfig:
     """Frozen pretrained image encoder and the feature cache it produces."""
 
-    name: str = "tf_efficientnet_b0.in1k"
+    name: str = "maxvit_tiny_tf_512.in1k"
     pretrained: bool = True
     # "spatial" keeps the [C, H, W] feature map as C-major tokens,
-    # e.g. [320, 7, 7] -> [49, 320].
+    # e.g. [512, 16, 16] -> [256, 512].
     feature_mode: str = "spatial"
-    image_size: int = 224
+    image_size: int = 512
     # Images per encoder forward pass (feature-cache construction only).
-    batch_size: int = 64
+    batch_size: int = 8
     cache_dir: str = "features"
     # Storage dtype of the cached features. float16 halves disk/RAM use; the
     # trainer casts each batch back to float32 before the bridge.
@@ -60,7 +60,7 @@ class EncoderConfig:
 class ModelConfig:
     """Bridge + Transformer decoder.  The encoder is not part of the trained model."""
 
-    encoder_dim: int = 320  # EfficientNet-B0 last stage; checked against the cache.
+    encoder_dim: int = 512  # MaxViT-T last stage; checked against the cache.
     d_model: int = 256
     nhead: int = 4
     num_layers: int = 2
@@ -69,12 +69,12 @@ class ModelConfig:
     # "linear_ln_dropout" (baseline) or "linear" (experiment A).
     bridge: str = "linear_ln_dropout"
     max_seq_len: int = 40
-    max_img_tokens: int = 196
+    max_img_tokens: int = 256
 
 
 @dataclass
 class TrainConfig:
-    batch_size: int = 64
+    batch_size: int = 32
     epochs: int = 20
     lr: float = 1e-3
     weight_decay: float = 0.01
@@ -109,8 +109,8 @@ class EvalConfig:
 
 @dataclass
 class ExperimentConfig:
-    name: str = "baseline"
-    output_dir: str = "runs/baseline"
+    name: str = "maxvit_tiny_512"
+    output_dir: str = "runs/maxvit_tiny_512"
     seed: int = 42
     device: str = "auto"  # auto | mps | cuda | cpu
     data_root: str | None = None

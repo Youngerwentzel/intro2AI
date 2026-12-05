@@ -25,7 +25,7 @@ def _duration(seconds: float) -> str:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--run", default="runs/baseline", help="run directory to summarise")
+    parser.add_argument("--run", default="runs/maxvit_tiny_512", help="run directory to summarise")
     parser.add_argument("--examples", type=int, default=6, help="how many example captions to show")
     return parser.parse_args()
 

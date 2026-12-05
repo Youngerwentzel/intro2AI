@@ -1,28 +1,40 @@
-# AIAA 2205 — Image Captioning
+# AIAA 2205 — Image Captioning (v2, MaxViT encoder)
 
 A clean, reproducible training codebase for the course project "generate one English
-description per image".  The design follows the team plan: a **frozen pretrained image
-encoder**, a **trainable bridge**, and a **trainable Transformer decoder**, trained
-jointly on the caption loss and selected on validation MiniLM similarity.
+description per image".  A **frozen pretrained image encoder** feeds a **trainable
+bridge** and a **trainable Transformer decoder**, trained jointly on the caption loss
+and selected on validation MiniLM similarity.
+
+This branch (`new-encoder-branch`) is **v2**: the encoder is now
+**MaxViT-Tiny at 512×512**, which raised validation MiniLM from **0.5572 → 0.6123**.
+The original EfficientNet-B0 v1 setup is preserved under `configs/legacy_b0/` for the
+report and for direct comparison.
 
 ```text
-Image 224×224
-  → frozen EfficientNet-B0 (ImageNet)          [320, 7, 7]
-  → 49 visual tokens                           [49, 320]
-  → trainable bridge (Linear → LayerNorm → Dropout)
-  → Transformer memory                         [49, 256]
+Image 512×512
+  → frozen MaxViT-T 512 (ImageNet-1k)          [512, 16, 16]
+  → 256 visual tokens                           [256, 512]
+  → trainable bridge (Linear → LayerNorm → Dropout)  512 → 256
+  → Transformer memory                          [256, 256]
   → trainable 2-layer pre-LN Transformer decoder (4 heads, FFN 512, dropout 0.25)
   → greedy caption
 ```
 
-Baseline validation score (2,500 images, mean MiniLM cosine similarity): **0.5572**
-(best epoch 15 of 19; see [RESULTS.md](RESULTS.md)).
+| Model | Validation MiniLM (2,500 images) | R = (P−0.3)/0.7 | Prediction points |
+| --- | ---: | ---: | ---: |
+| **v2 MaxViT-T 512 (this branch)** | **0.612335** | **44.6%** | **12/15** |
+| v1 EfficientNet-B0 | 0.557208 | 36.7% | 12/15 |
+| v1 B0, lr 3e-4 | 0.559249 | 37.0% | 12/15 |
 
-> New to deep learning or to this project?  Read
-> [docs/BEGINNERS.md](docs/BEGINNERS.md) first — it explains CSVs, the encoder/bridge/
-> decoder, checkpoints, and every file in plain language.
+The next band (15/15) requires **P > 0.65**; v2 is close but not there yet.  The report
+and notebook are 21 of the 36 points, so keep those in proportion.
 
-See [RESULTS.md](RESULTS.md) for the learning curve and experiment table.
+![v2 baseline learning curve](docs/images/maxvit_learning_curve.png)
+
+> New to the project?  Read [docs/BEGINNERS.md](docs/BEGINNERS.md) first — it explains
+> CSVs, the encoder/bridge/decoder, checkpoints, and every file in plain language.
+
+See [RESULTS.md](RESULTS.md) for the per-epoch learning curve and experiment table.
 
 ---
 
@@ -31,10 +43,11 @@ See [RESULTS.md](RESULTS.md) for the learning curve and experiment table.
 ```text
 baseline/
 ├── configs/
-│   ├── baseline.yaml              # shared reference configuration
-│   ├── exp_bridge_linear.yaml     # experiment A: Linear vs Linear+LN+Dropout
-│   ├── exp_decoder_1layer.yaml    # experiment B: 1 vs 2 decoder layers
-│   └── exp_lr_3e-4.yaml           # experiment C: lr 3e-4 vs 1e-3
+│   ├── baseline.yaml              # v2 reference: MaxViT-T 512
+│   ├── exp_bridge_linear.yaml     # v2 experiment A: Linear vs Linear+LN+Dropout
+│   ├── exp_decoder_1layer.yaml    # v2 experiment B: 1 vs 2 decoder layers
+│   ├── exp_lr_3e-4.yaml           # v2 experiment C: lr 3e-4 vs 1e-3
+│   └── legacy_b0/                 # v1 EfficientNet-B0 configs and probes (historical)
 ├── caption/                       # importable package (no side effects)
 │   ├── config.py                  # typed YAML config + data-root discovery
 │   ├── data.py                    # labels, tokenizer, vocabulary, dataset
@@ -54,7 +67,8 @@ baseline/
 ├── tests/self_test.py             # offline checks (optionally MiniLM/data)
 ├── docs/
 │   ├── BEGINNERS.md               # plain-language intro: CSV, model, files
-│   └── SUBMISSION.md              # packaging checklist for the course ZIP
+│   ├── SUBMISSION.md              # packaging checklist for the course ZIP
+│   └── images/                    # committed learning-curve plots
 ├── features/                      # cached frozen-encoder features (gitignored)
 ├── runs/                          # one directory per experiment (gitignored)
 ├── requirements.txt
@@ -99,33 +113,40 @@ Run all commands from the repository root.
 ```bash
 export DATA_ROOT=/path/to/AIAA2205Project
 
-# 0) inspect the already-trained baseline (no data or GPU needed)
+# 0) inspect the already-trained v2 reference run (no data or GPU needed)
 python3 scripts/show_results.py
 
 #    verify the metric and the data wiring
 python3 tests/self_test.py --data-root "$DATA_ROOT" --with-minilm
 
-# 1) precompute frozen encoder features (~1 min on MPS, ~430 MB on disk)
+# 1) precompute frozen MaxViT features (~2–5 min on MPS; ~3.8 GB on disk)
 python3 scripts/prepare_features.py --config configs/baseline.yaml --data-root "$DATA_ROOT"
 
-# 2) train the baseline (~20 s/epoch on MPS; writes runs/baseline/)
-python3 scripts/train.py --config configs/baseline.yaml --data-root "$DATA_ROOT"
+# 2) train a fresh v2 baseline copy (~10–11 min on MPS)
+python3 scripts/train.py --config configs/baseline.yaml --data-root "$DATA_ROOT" \
+    --output-dir runs/my_maxvit_baseline
 
 # 3) rescore the best validation predictions independently
 python3 scripts/evaluate.py \
-    --predictions runs/baseline/val_predictions/best.csv \
+    --predictions runs/my_maxvit_baseline/val_predictions/best.csv \
     --data-root "$DATA_ROOT"
 
 # 4) export a self-contained checkpoint (encoder + bridge + decoder)
-python3 scripts/export_model.py --checkpoint runs/baseline/checkpoints/best.pt
+python3 scripts/export_model.py \
+    --checkpoint runs/my_maxvit_baseline/checkpoints/best.pt
 
 # 5) final Test inference (run only after the model/generation settings are frozen)
-python3 scripts/predict.py --final-model runs/baseline/model/final_model.pt \
+python3 scripts/predict.py \
+    --final-model runs/my_maxvit_baseline/model/final_model.pt \
     --split test --data-root "$DATA_ROOT" --output test_predictions.csv
 ```
 
 `prepare_features.py` is optional for training: `train.py` will build a missing cache
-automatically.  Pre-building it once and sharing it saves every teammate a minute.
+automatically.  Pre-building it once and sharing it saves every teammate several
+minutes.
+
+The reference run used in this README is `runs/maxvit_tiny_512/` (v2, 0.612335).  The
+fresh run above is a new copy so the reference artifacts are not overwritten.
 
 ---
 
@@ -135,17 +156,21 @@ The encoder is frozen, so its outputs are deterministic and can be computed once
 
 | Split | Shape | dtype | Size |
 | --- | --- | --- | --- |
-| Training | `[12000, 49, 320]` | float16 | 359 MB |
-| Validation | `[2500, 49, 320]` | float16 | 75 MB |
+| Training | `[12000, 256, 512]` | float16 | 3.1 GB |
+| Validation | `[2500, 256, 512]` | float16 | 0.66 GB |
 
 `features/manifest.json` records the encoder name, preprocessing, tensor shape and a
 **SHA-256 of the encoder weights**.  Loading a cache with a different encoder or
 preprocessing raises an error instead of silently training on stale features.  The
 trainer casts each batch to float32 before the bridge; the cache itself stays fp16.
 
+The v2 encoder is MaxViT-T 512: 16×16 spatial positions, each with 512 channels.  The
+legacy B0 cache (`[N, 49, 320]`) can coexist in `features/`; the filenames include the
+encoder name and image size.
+
 To share the cache within the team, copy `features/*.pt` between machines (or let each
-teammate rebuild it, ~1 min).  Do **not** mix caches built with different encoder
-weights or preprocessing.  Caches are gitignored because they are large and derived.
+teammate rebuild it).  Do **not** mix caches built with different encoder weights or
+preprocessing.  Caches are gitignored because they are large and derived.
 
 The Test split is never cached during training or model selection; `predict.py`
 streams it through the encoder only at final-inference time.
@@ -157,30 +182,32 @@ streams it through the encoder only at final-inference time.
 Every run is fully described by one YAML file; the resolved config is written to
 `runs/<name>/config.json`.  Edit YAML rather than code.
 
-| Block | Key choices (baseline) |
+| Block | Key choices (v2 baseline) |
 | --- | --- |
 | `data` | `max_len: 36`, `min_freq: 2` (vocabulary from training captions only) |
-| `encoder` | `tf_efficientnet_b0.in1k`, frozen, spatial `[49,320]`, 224×224, fp16 cache |
-| `model` | `d_model: 256`, `nhead: 4`, `num_layers: 2`, `dim_feedforward: 512`, `dropout: 0.25`, `bridge: linear_ln_dropout` |
-| `train` | batch 64, AdamW lr 1e-3, weight decay 0.05, label smoothing 0.1, 100-step warmup, grad clip 1.0, 20 epochs, early-stop patience 4 |
+| `encoder` | `maxvit_tiny_tf_512.in1k`, frozen, spatial `[256,512]`, 512×512, encoder batch 8, fp16 cache |
+| `model` | `encoder_dim: 512`, `d_model: 256`, `nhead: 4`, `num_layers: 2`, `dim_feedforward: 512`, `dropout: 0.25`, `bridge: linear_ln_dropout`, `max_img_tokens: 256` |
+| `train` | batch 32 (over cached features), AdamW lr 1e-3, weight decay 0.05, label smoothing 0.1, 100-step warmup, grad clip 1.0, 20 epochs, early-stop patience 4 |
 | `generation` | greedy, max 25 new tokens, at least 1 token, `<UNK>` forbidden |
 | `eval` | frozen `Text_Embedding_Model/`, MiniLM max length 64 |
 
 Baseline rationale: the encoder is the only pretrained component and stays frozen, so
-the 2.45 M trainable parameters (bridge + decoder) are learned purely from the 12,000
-course training captions.  Pre-LN decoder layers keep constant-LR training stable; the
-100-step warmup avoids early divergence.  Dropout 0.25, weight decay 0.05 and label
-smoothing 0.1 were chosen on validation: they reduced overfitting and raised the best
-validation similarity from 0.5404 (dropout 0.1, no label smoothing) to 0.5572, while a
-stronger setting (dropout 0.3, weight decay 0.1) fell back to 0.5496.  No image
-augmentation is used, keeping preprocessing deterministic across
-training/validation/inference.
+the 2.52 M trainable parameters (bridge + decoder) are learned purely from the 12,000
+course training captions.  MaxViT-T 512 adds global attention to a convolutional
+backbone and provides much richer object/scene features than B0; 256 tokens retain
+spatial detail.  Pre-LN decoder layers keep constant-LR training stable; the 100-step
+warmup avoids early divergence.  Dropout 0.25, weight decay 0.05 and label smoothing
+0.1 were selected on validation during v1 and carried over.  No image augmentation is
+used, keeping preprocessing deterministic across training/validation/inference.
+
+The encoder and decoder are trained **jointly**: one caption loss, one AdamW optimizer,
+updates to both the bridge and the decoder; the encoder is frozen.
 
 ### Command-line overrides
 
 ```bash
 python3 scripts/train.py --config configs/baseline.yaml \
-    --output-dir runs/my_try --epochs 12 --lr 5e-4 --batch-size 32 --device mps --seed 7
+    --output-dir runs/my_try --epochs 12 --lr 5e-4 --batch-size 16 --device mps --seed 7
 python3 scripts/train.py --config configs/baseline.yaml \
     --resume runs/my_try/checkpoints/latest.pt
 ```
@@ -188,15 +215,19 @@ python3 scripts/train.py --config configs/baseline.yaml \
 Useful flags: `--force-features` (rebuild cache), `--overwrite` (replace an existing
 run), `--resume [path]` (continue with model, optimizer and RNG state).
 
+Note: `--batch-size` overrides the number of **cached-feature** training samples per
+batch (`train.batch_size`), not the image encoder batch (`encoder.batch_size`, 8 for
+512 px MaxViT).
+
 ---
 
-## Controlled experiments
+## Controlled experiments (v2)
 
 Each experiment copies `configs/baseline.yaml`, changes **one factor**, and writes its
 own `runs/<experiment>/`.  Everything else — data, encoder, vocabulary, preprocessing,
 optimizer, batch size, epochs, seed, validation procedure — stays fixed.
 
-| ID | Owner | Config | Change vs baseline | Trained modules |
+| ID | Owner | Config | Change vs v2 baseline | Trained modules |
 | --- | --- | --- | --- | --- |
 | baseline | shared | `configs/baseline.yaml` | — | bridge + decoder |
 | A | | `configs/exp_bridge_linear.yaml` | `bridge: linear` (no LayerNorm/Dropout) | bridge + decoder |
@@ -219,16 +250,15 @@ Rules for a fair comparison:
 - Do not splice a bridge from one run with a decoder from another; they were trained
   together.
 
-Results go into the shared table in [RESULTS.md](RESULTS.md).  With multiple GPUs,
-each experiment can run in parallel; on one GPU, queue them and check memory/throughput
-before launching another process.
+The v1 EfficientNet-B0 experiment configs and their results are under
+`configs/legacy_b0/` and in [RESULTS.md](RESULTS.md).  Keep the v1 and v2 runs separate.
 
 ---
 
 ## Run directory
 
 ```text
-runs/baseline/
+runs/maxvit_tiny_512/
 ├── config.json                 # fully resolved configuration
 ├── vocab.json                  # token list + special ids + min_freq
 ├── metrics.jsonl               # one JSON record per epoch
@@ -248,6 +278,14 @@ The training checkpoint stores the architecture, vocabulary, generation settings
 feature-cache hashes and RNG state, so `--resume` and `export_model.py` reconstruct the
 model exactly.  The final model additionally embeds the frozen encoder weights, so
 inference needs no network access beyond `pip install -r requirements.txt`.
+
+The v2 final model is **131,611,077 bytes (125.5 MiB)** — under the
+200,000,000-byte course limit.  It is larger than GitHub's 100 MB normal-file limit, so
+keep it out of git (a Release asset or Drive link is the right way to share it).
+
+MaxViT at 512 px needs an encoder batch of **8** on a 16 GB MPS machine.  `predict.py`
+now reads `encoder.batch_size` from the checkpoint config automatically; do not force
+`--batch-size 64`.
 
 ---
 
@@ -273,15 +311,17 @@ bitwise deterministic; the seed, data order and model initialization are fixed.
 
 ## Baseline results
 
-See [RESULTS.md](RESULTS.md) for the full per-epoch table and the team's comparison
-table.
+See [RESULTS.md](RESULTS.md) for the full per-epoch table and the comparison table.
 
-| Run | Best epoch | Val MiniLM | Runtime | Best checkpoint |
-| --- | ---: | ---: | ---: | ---: |
-| baseline | 15 | 0.5572 | 6m 23s | 9.4 MB |
+| Run | Encoder | Best epoch | Val MiniLM | Runtime | Best checkpoint | Final model |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **v2 baseline** | MaxViT-T 512 | 19 / 20 | **0.6123** | 10m 28s | 9.7 MB | 131.6 MB |
+| v1 baseline | EfficientNet-B0 | 15 / 19 | 0.5572 | 6m 23s | 9.4 MB | 23.4 MB |
+| v1 experiment C | EfficientNet-B0, lr 3e-4 | 20 / 20 | 0.5592 | 6m 30s | 9.4 MB | 23.4 MB |
 
-The exported `final_model.pt` (encoder + bridge + decoder) is **23.4 MB**, well below
-the 200,000,000-byte course limit.
+The v1 C-vs-baseline difference was not statistically significant; see
+[RESULTS.md](RESULTS.md).  v2 is the new best single model and is still in the 12/15
+band (R = 44.6%); reaching 15/15 needs P > 0.65.
 
 ---
 
@@ -289,8 +329,9 @@ the 200,000,000-byte course limit.
 
 [docs/SUBMISSION.md](docs/SUBMISSION.md) maps this repository to the required
 `Group_ID/` structure (`test_predictions.csv`, `report.pdf`, `code/`,
-`model/final_model.pt`) and lists the final checks.  Do not copy the course dataset or
-`Text_Embedding_Model/` into the submission.
+`model/final_model.pt`) and lists the final checks.  Use the v2 final model if it remains
+the best on your validation runs.  Do not copy the course dataset,
+`Text_Embedding_Model/`, feature caches, or the 131.6 MB checkpoint into git.
 
 ---
 
@@ -299,7 +340,8 @@ the 200,000,000-byte course limit.
 - Only the provided training images/captions are used to fit parameters.
 - Validation is used for model selection/early stopping, not for gradients.
 - Test is touched only by `scripts/predict.py --split test` after selection.
-- The encoder is a pretrained ImageNet CNN (allowed); no pretrained text decoder,
-  captioning model, external image-caption data, or vision-language API is used.
+- The encoder is a pretrained **image** encoder (MaxViT, ImageNet-1k; the legacy B0 is
+  also ImageNet-1k).  No pretrained text decoder, image-captioning model,
+  vision-language model, external image-caption data, or vision-language API is used.
 - `all-MiniLM-L6-v2` is frozen, used only for scoring, and never back-propagated
   through or included in the generation model.

@@ -27,8 +27,8 @@ then, touch Test:
 
 ```bash
 export DATA_ROOT=/path/to/AIAA2205Project
-python scripts/predict.py \
-    --final-model runs/<best>/model/final_model.pt \
+python3 scripts/predict.py \
+    --final-model runs/maxvit_tiny_512/model/final_model.pt \
     --split test \
     --data-root "$DATA_ROOT" \
     --output test_predictions.csv
@@ -43,7 +43,7 @@ Expected Test count: **2,625** rows plus the header.
 ## 2. Verify the checkpoint
 
 ```bash
-python scripts/export_model.py --checkpoint runs/<best>/checkpoints/best.pt
+python3 scripts/export_model.py --checkpoint runs/maxvit_tiny_512/checkpoints/best.pt
 ```
 
 - The script refuses to export if the encoder weights do not match the feature-cache
@@ -51,7 +51,7 @@ python scripts/export_model.py --checkpoint runs/<best>/checkpoints/best.pt
 - It reloads the exported file, checks the encoder hash and completes a strict
   `load_state_dict` for both encoder and bridge/decoder.
 - It enforces the **strictly < 200,000,000-byte** limit and prints the component sizes.
-  The baseline is about 23 MB.
+  The v2 MaxViT model is 131,611,077 bytes (125.5 MiB).
 
 ## 3. Assemble the folder
 
@@ -61,8 +61,9 @@ mkdir -p "$GROUP/code" "$GROUP/model"
 
 cp test_predictions.csv "$GROUP/"
 cp report.pdf           "$GROUP/"          # compiled from the CVPR author kit
-cp runs/<best>/model/final_model.pt "$GROUP/model/"
+cp runs/maxvit_tiny_512/model/final_model.pt "$GROUP/model/"
 cp requirements.txt     "$GROUP/code/"
+# code/configs include the v2 MaxViT baseline and configs/legacy_b0/ for the v1 report.
 
 # code: copy the package + scripts + best config + README
 cp -R caption  "$GROUP/code/"
@@ -89,17 +90,20 @@ model.load_state_dict(payload["model_state"])
 vocab = CaptionVocabulary.from_dict(payload["vocabulary"])
 ```
 
-`final_model.pt` contains `encoder_state` (timm `tf_efficientnet_b0.in1k`,
+`final_model.pt` contains `encoder_state` (timm `maxvit_tiny_tf_512.in1k`,
 `features_only`), `model_state`, `architecture`, `config`, `vocabulary`, `generation`,
 and the preprocessing image size.  Encoder preprocessing is the timm evaluation
-transform recorded in the training config (bicubic resize to 256, center crop 224,
-ImageNet mean/std).
+transform recorded in the training config (bicubic resize to 512, center crop 512,
+mean/std 0.5).  MaxViT at 512 px needs an encoder batch of 8 on 16 GB MPS; `predict.py`
+reads that from the config automatically.
 
 ## 4. Final checks (assign to a different member than the one who trained)
 
 - [ ] `test_predictions.csv` has 2,625 data rows, exact header, unique stem ids, no
       empty text, UTF-8, no index column.
-- [ ] `model/final_model.pt` exists, reloads strictly, is < 200,000,000 bytes.
+- [ ] `model/final_model.pt` exists, reloads strictly, is < 200,000,000 bytes
+      (v2 MaxViT: 131,611,077 bytes).
+- [ ] Test inference ran with encoder batch 8 (automatic; do not force 64).
 - [ ] `report.pdf` is exactly four pages of main text plus contribution statement and
       references, compiled with `cvpr.sty` camera-ready style.
 - [ ] `code/requirements.txt`, `code/README.md`, `model/README.md` are present.

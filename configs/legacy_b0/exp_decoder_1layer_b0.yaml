@@ -1,8 +1,10 @@
-# Encoder experiment: frozen MaxViT-Tiny at 512×512 (ImageNet-1k).
-# Only the encoder, its resolution, and the two batch sizes change vs baseline.
-# 31M-param encoder → 131 MB final checkpoint, 16×16 = 256 visual tokens.
-name: maxvit_tiny_512
-output_dir: runs/maxvit_tiny_512
+# Legacy v1 (B0) experiment variant — historical, one factor changes.
+# Requires the EfficientNet-B0 feature cache.  Output: runs/decoder_1layer
+#
+# This file is the shared reference configuration.  Controlled experiments copy it
+# and change exactly one block (see configs/exp_*.yaml and README.md).
+name: decoder_1layer_b0
+output_dir: runs/decoder_1layer
 
 # auto | mps | cuda | cpu.  "auto" prefers CUDA, then Apple MPS, then CPU.
 device: auto
@@ -20,27 +22,27 @@ data:
   min_freq: 2        # vocab = special tokens + words seen >= 2 times in training captions
 
 encoder:
-  name: maxvit_tiny_tf_512.in1k
+  name: tf_efficientnet_b0.in1k
   pretrained: true
   feature_mode: spatial   # [320, 7, 7] -> [49, 320] tokens per image
-  image_size: 512
-  batch_size: 8           # feature-cache extraction only (512px is memory heavy)
+  image_size: 224
+  batch_size: 64          # feature-cache extraction only
   cache_dir: features
   dtype: float16          # cache storage; batches are cast to float32 for training
 
 model:
-  encoder_dim: 512
+  encoder_dim: 320
   d_model: 256
   nhead: 4
-  num_layers: 2           # experiment B compares 1 vs 2
+  num_layers: 1           # experiment B: single decoder layer (baseline uses 2)
   dim_feedforward: 512
   dropout: 0.25
   bridge: linear_ln_dropout  # baseline; experiment A compares "linear"
   max_seq_len: 40
-  max_img_tokens: 256    # 16×16 tokens for 512px input
+  max_img_tokens: 196
 
 train:
-  batch_size: 32
+  batch_size: 64
   epochs: 20
   lr: 0.001               # experiment C compares 3e-4
   weight_decay: 0.05

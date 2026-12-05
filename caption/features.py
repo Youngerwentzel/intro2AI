@@ -1,9 +1,9 @@
 """Frozen pretrained image encoder + on-disk feature cache.
 
 The encoder is never trained.  Its outputs are extracted once per split and
-cached as ``[N, positions, channels]`` (``[N, 49, 320]`` for EfficientNet-B0 at
-224x224), so bridge/decoder experiments only re-read small tensors instead of
-re-running the CNN.  Cache metadata records the encoder name, preprocessing,
+cached as ``[N, positions, channels]`` (``[N, 256, 512]`` for MaxViT-T at
+512x512; the legacy B0 cache is ``[N, 49, 320]``), so bridge/decoder experiments
+only re-read small tensors instead of re-running the image encoder.  Cache metadata records the encoder name, preprocessing,
 weights hash and tensor shapes; loading a cache with a different encoder
 configuration raises instead of silently training on stale features.
 """

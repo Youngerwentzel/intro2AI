@@ -7,7 +7,7 @@ Examples
     python scripts/evaluate.py --self-check --data-root /path/to/AIAA2205Project
 
     # Score our own validation predictions
-    python scripts/evaluate.py --predictions runs/baseline/val_predictions/best.csv \
+    python scripts/evaluate.py --predictions runs/maxvit_tiny_512/val_predictions/best.csv \
         --data-root /path/to/AIAA2205Project
 """
 

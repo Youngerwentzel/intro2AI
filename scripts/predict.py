@@ -4,11 +4,11 @@
 Examples
 --------
     # Validation predictions + MiniLM score (uses a training checkpoint)
-    python scripts/predict.py --checkpoint runs/baseline/checkpoints/best.pt \
+    python scripts/predict.py --checkpoint runs/maxvit_tiny_512/checkpoints/best.pt \
         --split validation --data-root /path/to/AIAA2205Project
 
     # Final Test predictions from the exported model (no encoder download needed)
-    python scripts/predict.py --final-model runs/baseline/model/final_model.pt \
+    python scripts/predict.py --final-model runs/maxvit_tiny_512/model/final_model.pt \
         --split test --data-root /path/to/AIAA2205Project --output test_predictions.csv
 """
 
