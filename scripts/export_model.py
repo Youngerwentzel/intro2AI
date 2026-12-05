@@ -64,7 +64,9 @@ def main() -> int:
     print(f"[export] checkpoint={checkpoint_path}")
     print(f"[export] output={output}")
 
-    encoder = build_encoder(cfg.encoder.name, pretrained=True, device=args.device)
+    encoder = build_encoder(
+        cfg.encoder.name, pretrained=True, device=args.device, feature_mode=cfg.encoder.feature_mode
+    )
     current_hash = encoder_state_sha256(encoder)
     expected_hash = checkpoint.get("feature_meta", {}).get("train_sha256")
     if expected_hash and current_hash != expected_hash:
@@ -110,7 +112,9 @@ def main() -> int:
 
     # -- verification -------------------------------------------------------
     reloaded = torch.load(output, map_location="cpu", weights_only=False)
-    encoder_reload = build_encoder(cfg.encoder.name, pretrained=False, device="cpu")
+    encoder_reload = build_encoder(
+        cfg.encoder.name, pretrained=False, feature_mode=cfg.encoder.feature_mode
+    )
     encoder_reload.load_state_dict(reloaded["encoder_state"], strict=True)
     if encoder_state_sha256(encoder_reload) != current_hash:
         raise SystemExit("Reloaded encoder hash does not match the exported hash")

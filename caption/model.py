@@ -12,6 +12,8 @@ C encoder channels (512), D model width (256), T tokens, V vocabulary size.
 
 from __future__ import annotations
 
+from math import isfinite
+
 import torch
 from torch import nn
 
@@ -21,20 +23,18 @@ from .data import BOS_ID, EOS_ID, PAD_ID, UNK_ID
 class VisualBridge(nn.Module):
     """Project encoder tokens ``[B, S, C]`` to decoder width ``[B, S, D]``.
 
-    Two variants are supported so that experiment A only changes this module:
-    ``linear`` and ``linear_ln_dropout`` (baseline: Linear -> LayerNorm -> Dropout).
+    Supported variants: ``linear``, ``linear_ln``, and ``linear_ln_dropout`` (baseline).
     """
 
     def __init__(self, encoder_dim: int, d_model: int, kind: str = "linear_ln_dropout", dropout: float = 0.1):
         super().__init__()
         if kind == "linear":
             self.projection = nn.Linear(encoder_dim, d_model)
-        elif kind == "linear_ln_dropout":
-            self.projection = nn.Sequential(
-                nn.Linear(encoder_dim, d_model),
-                nn.LayerNorm(d_model),
-                nn.Dropout(dropout),
-            )
+        elif kind in {"linear_ln", "linear_ln_dropout"}:
+            layers = [nn.Linear(encoder_dim, d_model), nn.LayerNorm(d_model)]
+            if kind == "linear_ln_dropout":
+                layers.append(nn.Dropout(dropout))
+            self.projection = nn.Sequential(*layers)
         else:
             raise ValueError(f"Unknown bridge kind {kind!r}")
         self.encoder_dim = int(encoder_dim)
@@ -205,17 +205,29 @@ class CaptionModel(nn.Module):
         max_new_tokens: int = 25,
         min_new_tokens: int = 1,
         forbid_unk: bool = True,
+        beam_size: int = 1,
+        length_penalty: float = 0.7,
     ) -> list[list[int]]:
-        """Greedy decode **without** reference prefixes; returns ids without BOS/EOS.
+        """Decode without reference prefixes using greedy search or a beam.
 
         BOS/PAD are always forbidden, EOS is forbidden for the first
         ``min_new_tokens`` steps and UNK is forbidden by default, so the output
-        is always a non-empty, printable description.
+        is always a non-empty, printable description. Length penalty only
+        affects beam search. A value of zero uses cumulative log probability.
         """
         was_training = self.training
         self.eval()
         try:
+            if beam_size > 1 and not isfinite(length_penalty):
+                raise ValueError("length_penalty must be finite")
             memory = self.encode_visual(features)
+            if beam_size < 1:
+                raise ValueError("beam_size must be positive")
+            if beam_size > 1:
+                return self._generate_beam(
+                    memory, beam_size, bos_id, eos_id, pad_id, unk_id,
+                    max_new_tokens, min_new_tokens, forbid_unk, length_penalty,
+                )
             batch = memory.shape[0]
             device = memory.device
             tokens = torch.full((batch, 1), bos_id, dtype=torch.long, device=device)
@@ -258,6 +270,52 @@ class CaptionModel(nn.Module):
             return generated
         finally:
             self.train(was_training)
+
+    def _generate_beam(
+        self, memory, beam_size, bos_id, eos_id, pad_id, unk_id,
+        max_new_tokens, min_new_tokens, forbid_unk, length_penalty,
+    ) -> list[list[int]]:
+        """Keep the top sequences by length-adjusted log probability."""
+        batch, positions, width = memory.shape
+        device = memory.device
+        vocab = self.decoder.output.out_features
+        if beam_size > vocab - 3 - int(forbid_unk):
+            raise ValueError("beam_size exceeds the number of allowed initial tokens")
+        memory = memory.unsqueeze(1).expand(-1, beam_size, -1, -1)
+        memory = memory.reshape(batch * beam_size, positions, width)
+        tokens = torch.full((batch, beam_size, 1), bos_id, dtype=torch.long, device=device)
+        scores = torch.full((batch, beam_size), -torch.inf, device=device)
+        scores[:, 0] = 0
+        lengths = torch.zeros((batch, beam_size), dtype=torch.long, device=device)
+        finished = torch.zeros_like(lengths, dtype=torch.bool)
+        for step in range(max_new_tokens):
+            log_probs = self.decoder(memory, tokens.flatten(0, 1))[:, -1].float().log_softmax(-1)
+            log_probs = log_probs.reshape(batch, beam_size, vocab)
+            log_probs[..., [bos_id, pad_id]] = -torch.inf
+            if forbid_unk:
+                log_probs[..., unk_id] = -torch.inf
+            if step < min_new_tokens:
+                log_probs[..., eos_id] = -torch.inf
+            # Completed hypotheses retain their score and length.
+            log_probs = log_probs.masked_fill(finished.unsqueeze(-1), -torch.inf)
+            log_probs[..., eos_id] = torch.where(finished, 0.0, log_probs[..., eos_id])
+            candidates = scores.unsqueeze(-1) + log_probs
+            next_lengths = lengths + (~finished).long()
+            penalty = ((5 + next_lengths.float()) / 6).pow(length_penalty)
+            ranked = (candidates / penalty.unsqueeze(-1)).flatten(1)
+            choices = ranked.topk(beam_size, dim=1).indices
+            parents = choices // vocab
+            next_ids = choices % vocab
+            scores = candidates.flatten(1).gather(1, choices)
+            lengths = next_lengths.gather(1, parents)
+            finished = finished.gather(1, parents) | next_ids.eq(eos_id)
+            prefix = tokens.gather(1, parents.unsqueeze(-1).expand(-1, -1, tokens.size(-1)))
+            tokens = torch.cat((prefix, next_ids.unsqueeze(-1)), dim=-1)
+            if finished.all():
+                break
+
+        return [[token for token in sequence[1:] if token != eos_id]
+                for sequence in tokens[:, 0].tolist()]
 
     # -- helpers ------------------------------------------------------------
     def trainable_parameters(self):

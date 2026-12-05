@@ -46,6 +46,7 @@ class EncoderConfig:
     pretrained: bool = True
     # "spatial" keeps the [C, H, W] feature map as C-major tokens,
     # e.g. [512, 16, 16] -> [256, 512].
+    # "spatial_multilevel" aligns and concatenates the last two stages.
     feature_mode: str = "spatial"
     image_size: int = 512
     # Images per encoder forward pass (feature-cache construction only).
@@ -66,7 +67,7 @@ class ModelConfig:
     num_layers: int = 2
     dim_feedforward: int = 512
     dropout: float = 0.1
-    # "linear_ln_dropout" (baseline) or "linear" (experiment A).
+    # "linear_ln_dropout" (baseline), "linear_ln", or "linear".
     bridge: str = "linear_ln_dropout"
     max_seq_len: int = 40
     max_img_tokens: int = 256
@@ -153,13 +154,13 @@ class ExperimentConfig:
             raise ValueError("data.max_len must be at least 3 (BOS + token + EOS)")
         if self.data.min_freq < 1:
             raise ValueError("data.min_freq must be >= 1")
-        if self.encoder.feature_mode not in {"spatial"}:
-            raise ValueError("encoder.feature_mode currently supports only 'spatial'")
+        if self.encoder.feature_mode not in {"spatial", "spatial_multilevel"}:
+            raise ValueError("encoder.feature_mode must be 'spatial' or 'spatial_multilevel'")
         if self.encoder.dtype not in {"float16", "float32"}:
             raise ValueError("encoder.dtype must be 'float16' or 'float32'")
-        if self.model.bridge not in {"linear", "linear_ln_dropout"}:
+        if self.model.bridge not in {"linear", "linear_ln", "linear_ln_dropout"}:
             raise ValueError(
-                "model.bridge must be 'linear' or 'linear_ln_dropout', "
+                "model.bridge must be 'linear', 'linear_ln', or 'linear_ln_dropout', "
                 f"got {self.model.bridge!r}"
             )
         if self.model.d_model % self.model.nhead:

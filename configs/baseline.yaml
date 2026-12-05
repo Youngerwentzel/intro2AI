@@ -61,5 +61,5 @@ generation:
 
 eval:
   model_dir: Text_Embedding_Model
-  batch_size: 64
+  batch_size: 2
   max_length: 64

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Sequence
 
 import torch
+from torch.nn import functional as F
 from PIL import Image
 
 from .config import EncoderConfig
@@ -30,15 +31,16 @@ def build_encoder(
     *,
     pretrained: bool = True,
     device: torch.device | str = "cpu",
+    feature_mode: str = "spatial",
 ):
-    """Create a frozen timm feature extractor (last convolutional stage)."""
+    """Create a frozen timm feature extractor for the selected stages."""
     import timm
 
     model = timm.create_model(
         name,
         pretrained=pretrained,
         features_only=True,
-        out_indices=(-1,),
+        out_indices=(-2, -1) if feature_mode == "spatial_multilevel" else (-1,),
     )
     model.to(device)
     model.eval()
@@ -128,6 +130,17 @@ def validate_cache_meta(meta: dict, encoder: EncoderConfig) -> None:
         )
 
 
+def encode_visual_tokens(model, images: torch.Tensor, feature_mode: str) -> torch.Tensor:
+    """Use the same feature layout for cache construction and image inference."""
+    feature_maps = model(images)
+    last = feature_maps[-1]
+    if feature_mode == "spatial_multilevel":
+        # Align shallower detail to the deeper stage's grid and keep its channels.
+        earlier = F.adaptive_avg_pool2d(feature_maps[-2], last.shape[-2:])
+        last = torch.cat((last, earlier), dim=1)
+    return last.flatten(2).transpose(1, 2)
+
+
 # ---------------------------------------------------------------------------
 # Extraction
 # ---------------------------------------------------------------------------
@@ -141,24 +154,31 @@ def extract_features(
     batch_size: int = 64,
     dtype: str = "float16",
     progress: bool = True,
+    feature_mode: str = "spatial",
 ) -> torch.Tensor:
     """Encode all images into ``[N, H*W, C]`` tokens on CPU."""
     if not image_paths:
         raise ValueError("No image paths supplied to extract_features")
     storage_dtype = torch.float16 if dtype == "float16" else torch.float32
-    collected: list[torch.Tensor] = []
+    features: torch.Tensor | None = None
     started = time.perf_counter()
     total_batches = (len(image_paths) + batch_size - 1) // batch_size
     log_every = max(1, total_batches // 20)
 
     for batch_index, start in enumerate(range(0, len(image_paths), batch_size)):
         chunk = image_paths[start : start + batch_size]
-        images = torch.stack(
-            [transform(Image.open(path).convert("RGB")) for path in chunk]
-        ).to(device)
-        feature_map = model(images)[-1]  # [B, C, h, w]
-        tokens = feature_map.flatten(2).transpose(1, 2)  # [B, h*w, C]
-        collected.append(tokens.to(storage_dtype).cpu())
+        images = []
+        for path in chunk:
+            with Image.open(path) as image:
+                images.append(transform(image.convert("RGB")))
+        batch = torch.stack(images).to(device)
+        tokens = encode_visual_tokens(model, batch, feature_mode).to(storage_dtype).cpu()
+        if not torch.isfinite(tokens).all():
+            raise ValueError("Encoder produced NaN/Inf features; check preprocessing")
+        # Allocate the cache once to avoid duplicating the entire split at concatenation.
+        if features is None:
+            features = torch.empty((len(image_paths), *tokens.shape[1:]), dtype=storage_dtype)
+        features[start : start + len(chunk)].copy_(tokens)
 
         if progress and (batch_index % log_every == 0 or batch_index == total_batches - 1):
             done = min(start + batch_size, len(image_paths))
@@ -173,9 +193,7 @@ def extract_features(
     if progress:
         print(flush=True)
 
-    features = torch.cat(collected, dim=0)
-    if not torch.isfinite(features.float()).all():
-        raise ValueError("Encoder produced NaN/Inf features; check preprocessing")
+    assert features is not None
     return features
 
 
@@ -204,6 +222,7 @@ def build_feature_cache(
         encoder_config.name,
         pretrained=encoder_config.pretrained,
         device=device,
+        feature_mode=encoder_config.feature_mode,
     )
     transform = build_transform(model, encoder_config.image_size)
     transform_config = resolve_transform_config(model, encoder_config.image_size)
@@ -218,6 +237,7 @@ def build_feature_cache(
         batch_size=encoder_config.batch_size,
         dtype=encoder_config.dtype,
         progress=progress,
+        feature_mode=encoder_config.feature_mode,
     )
     elapsed = time.perf_counter() - started
     empty_device_cache(device)
@@ -240,7 +260,13 @@ def build_feature_cache(
         },
     }
 
-    torch.save(payload, path)
+    # Publish the cache after the full write so an interrupted save can be retried.
+    temporary_path = path.with_suffix(".pt.tmp")
+    try:
+        torch.save(payload, temporary_path)
+        temporary_path.replace(path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
     size_mb = path.stat().st_size / (1024 * 1024)
     print(
         f"[features] saved {path} | shape={tuple(features.shape)} "
