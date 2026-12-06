@@ -33,12 +33,13 @@ if str(ROOT) not in sys.path:
 
 from caption.config import ExperimentConfig, resolve_data_root  # noqa: E402
 from caption.data import CaptionVocabulary, load_split  # noqa: E402
-from caption.ensemble import generate_ensemble  # noqa: E402
+from caption.ensemble import generate_ensemble_multifeature  # noqa: E402
 from caption.evaluator import MiniLMEvaluator  # noqa: E402
 from caption.features import (  # noqa: E402
     build_encoder,
     build_transform,
     encoder_state_sha256,
+    feature_tokens_from_maps,
 )
 from caption.model import build_model_from_architecture  # noqa: E402
 from caption.pipeline import load_checkpoint, write_predictions_csv  # noqa: E402
@@ -67,25 +68,38 @@ def parse_args() -> argparse.Namespace:
 
 
 def load_inference_assets(args, cfg: ExperimentConfig | None):
-    """Return models, weights, vocabulary, generation, encoder, image size, hash, config."""
+    """Return models, weights, feature modes, vocabulary, generation, encoder, ..."""
     if args.final_model:
         payload = torch.load(args.final_model, map_location="cpu", weights_only=False)
         fmt = payload.get("format")
-        if fmt == "caption-ensemble-v1":
+
+        if fmt == "caption-ensemble-multifeature-v1":
+            members = payload["members"]
+            models, weights, feature_modes = [], [], []
+            for member in members:
+                model = build_model_from_architecture(member["architecture"])
+                model.load_state_dict(member["model_state"], strict=True)
+                models.append(model)
+                weights.append(float(member["weight"]))
+                feature_modes.append(member["feature_mode"])
+        elif fmt == "caption-ensemble-v1":
             architecture = payload["architecture"]
             models = []
             for state in payload["model_states"]:
-                member = build_model_from_architecture(architecture)
-                member.load_state_dict(state, strict=True)
-                models.append(member)
+                model = build_model_from_architecture(architecture)
+                model.load_state_dict(state, strict=True)
+                models.append(model)
             weights = [float(weight) for weight in payload["ensemble_weights"]]
             if len(models) != len(weights):
                 raise ValueError("Ensemble model/weight count mismatch")
+            single_mode = payload.get("feature_mode", cfg.encoder.feature_mode)
+            feature_modes = [single_mode] * len(models)
         elif fmt == "caption-final-v1":
             model = build_model_from_architecture(payload["architecture"])
             model.load_state_dict(payload["model_state"], strict=True)
             models = [model]
             weights = [1.0]
+            feature_modes = [payload.get("feature_mode", cfg.encoder.feature_mode)]
         else:
             raise ValueError(f"{args.final_model} is not a supported final model format")
 
@@ -93,12 +107,17 @@ def load_inference_assets(args, cfg: ExperimentConfig | None):
         encoder_name = payload["encoder_name"]
         image_size = int(payload.get("image_size", 224))
         expected_hash = payload.get("encoder_state_sha256")
-        encoder = build_encoder(encoder_name, pretrained=False)
+        encoder_mode = (
+            "spatial_multilevel"
+            if "spatial_multilevel" in feature_modes
+            else "spatial"
+        )
+        encoder = build_encoder(encoder_name, pretrained=False, feature_mode=encoder_mode)
         encoder.load_state_dict(payload["encoder_state"], strict=True)
         if expected_hash and encoder_state_sha256(encoder) != expected_hash:
             raise ValueError("Encoder weights in final_model.pt do not match their recorded hash")
         generation = payload["generation"]
-        return models, weights, vocabulary, generation, encoder, image_size, expected_hash, cfg
+        return models, weights, feature_modes, vocabulary, generation, encoder, image_size, expected_hash, cfg
 
     checkpoint = load_checkpoint(args.checkpoint, map_location="cpu")
     cfg = ExperimentConfig.from_dict(checkpoint["config"])
@@ -106,7 +125,8 @@ def load_inference_assets(args, cfg: ExperimentConfig | None):
     model.load_state_dict(checkpoint["model_state"], strict=True)
     vocabulary = CaptionVocabulary.from_dict(checkpoint["vocabulary"])
     expected_hash = checkpoint.get("feature_meta", {}).get("train_sha256")
-    encoder = build_encoder(cfg.encoder.name, pretrained=True)
+    feature_mode = cfg.encoder.feature_mode
+    encoder = build_encoder(cfg.encoder.name, pretrained=True, feature_mode=feature_mode)
     if expected_hash and encoder_state_sha256(encoder) != expected_hash:
         raise ValueError(
             "The pretrained encoder available now does not match the weights used to "
@@ -114,8 +134,7 @@ def load_inference_assets(args, cfg: ExperimentConfig | None):
             "timm weights cache."
         )
     generation = checkpoint["generation"]
-    return [model], [1.0], vocabulary, generation, encoder, int(cfg.encoder.image_size), expected_hash, cfg
-
+    return [model], [1.0], [feature_mode], vocabulary, generation, encoder, int(cfg.encoder.image_size), expected_hash, cfg
 
 def main() -> int:
     args = parse_args()
@@ -130,7 +149,7 @@ def main() -> int:
     data_root = resolve_data_root(args.data_root, cfg.data_root if cfg else None, repo_root=ROOT)
     print(f"[predict] data root={data_root}")
 
-    models, weights, vocabulary, generation, encoder, image_size, _, cfg = load_inference_assets(args, cfg)
+    models, weights, feature_modes, vocabulary, generation, encoder, image_size, _, cfg = load_inference_assets(args, cfg)
     for model in models:
         model.to(device).eval()
     encoder.to(device).eval()
@@ -173,17 +192,27 @@ def main() -> int:
             images = torch.stack(
                 [transform(Image.open(path).convert("RGB")) for path in chunk]
             ).to(device)
-            feature_map = encoder(images)[-1]
-            features = feature_map.flatten(2).transpose(1, 2).float()
+            feature_maps = encoder(images)
+            features_by_mode = {
+                mode: feature_tokens_from_maps(feature_maps, mode).float()
+                for mode in set(feature_modes)
+            }
             generate_kwargs = {
                 "max_new_tokens": int(generation.get("max_new_tokens", 25)),
                 "min_new_tokens": int(generation.get("min_new_tokens", 1)),
                 "forbid_unk": bool(generation.get("forbid_unk", True)),
             }
             if len(models) == 1:
-                token_ids = models[0].generate(features, **generate_kwargs)
+                token_ids = models[0].generate(
+                    features_by_mode[feature_modes[0]], **generate_kwargs
+                )
             else:
-                token_ids = generate_ensemble(models, weights, features, **generate_kwargs)
+                token_ids = generate_ensemble_multifeature(
+                    models,
+                    weights,
+                    [features_by_mode[mode] for mode in feature_modes],
+                    **generate_kwargs,
+                )
             descriptions.extend(vocabulary.decode(ids) for ids in token_ids)
             generated_token_counts.extend(len(ids) for ids in token_ids)
             print(

@@ -4,6 +4,13 @@ The ensemble averages the **next-token logits** of several independently trained
 models and picks the argmax.  Each model keeps its own bridge and decoder; they may
 share one frozen encoder.  This is not weight splicing: every member is a complete
 model trained on its own.
+
+Two entry points are provided:
+
+* :func:`generate_ensemble` — all members use the same visual feature tensor.
+* :func:`generate_ensemble_multifeature` — each member gets its own feature tensor,
+  which is needed when members use different encoder feature modes
+  (e.g. ``spatial`` and ``spatial_multilevel``).
 """
 
 from __future__ import annotations
@@ -14,10 +21,10 @@ from .data import BOS_ID, EOS_ID, PAD_ID, UNK_ID
 
 
 @torch.no_grad()
-def generate_ensemble(
+def generate_ensemble_multifeature(
     models: list,
     weights: list[float],
-    features: torch.Tensor,
+    features_list: list[torch.Tensor],
     *,
     bos_id: int = BOS_ID,
     eos_id: int = EOS_ID,
@@ -29,14 +36,14 @@ def generate_ensemble(
 ) -> list[list[int]]:
     """Greedy-decode with a weighted average of member logits.
 
-    ``models`` are :class:`caption.model.CaptionModel` instances; ``features`` is
-    ``[B, positions, channels]``.  Returns token ids without BOS/EOS/PAD, exactly
-    like ``CaptionModel.generate``.
+    ``models`` are :class:`caption.model.CaptionModel` instances; ``features_list``
+    contains one ``[B, positions, channels]`` tensor per model.  Returns token ids
+    without BOS/EOS/PAD, exactly like ``CaptionModel.generate``.
     """
     if not models:
         raise ValueError("At least one ensemble member is required")
-    if len(models) != len(weights):
-        raise ValueError("models and weights must have the same length")
+    if len(models) != len(weights) or len(models) != len(features_list):
+        raise ValueError("models, weights and features_list must have the same length")
     total_weight = float(sum(weights))
     if total_weight <= 0:
         raise ValueError("Ensemble weights must sum to a positive value")
@@ -45,9 +52,14 @@ def generate_ensemble(
     for model in models:
         model.eval()
     try:
-        memories = [model.encode_visual(features) for model in models]
-        batch = features.shape[0]
-        device = features.device
+        memories = [
+            model.encode_visual(features)
+            for model, features in zip(models, features_list)
+        ]
+        batch = features_list[0].shape[0]
+        if any(features.shape[0] != batch for features in features_list):
+            raise ValueError("All ensemble feature tensors must have the same batch size")
+        device = features_list[0].device
         tokens = torch.full((batch, 1), bos_id, dtype=torch.long, device=device)
         finished = torch.zeros(batch, dtype=torch.bool, device=device)
         generated: list[list[int]] = [[] for _ in range(batch)]
@@ -95,3 +107,15 @@ def generate_ensemble(
     finally:
         for model, training in zip(models, was_training):
             model.train(training)
+
+
+def generate_ensemble(
+    models: list,
+    weights: list[float],
+    features: torch.Tensor,
+    **kwargs,
+) -> list[list[int]]:
+    """Convenience wrapper when all members share one feature tensor."""
+    return generate_ensemble_multifeature(
+        models, weights, [features] * len(models), **kwargs
+    )

@@ -257,7 +257,7 @@ python3 scripts/train.py --config configs/baseline.yaml \
    `val_predictions/best.csv`, `samples_best.json`, `run_info.json`.
 
 `scripts/export_model.py` then bundles the frozen encoder, bridge and decoder into one
-`final_model.pt` (131.6 MB for a single model; the two-model ensemble is 141.7 MB; both under the 200 MB course limit).
+`final_model.pt` (131.6 MB single; 141.7 MB two-model ensemble; 152.0 MB three-model multilevel ensemble; all under 200 MB).
 
 ---
 

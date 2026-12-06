@@ -23,14 +23,17 @@ python3 scripts/evaluate.py \
 | v2 bridge_linear |  | bridge `linear` (no LayerNorm/dropout) | — | — | — | — | `runs/bridge_linear_maxvit` |
 | v2 decoder_1layer |  | 1 decoder layer | — | — | — | — | `runs/decoder_1layer_maxvit` |
 | v2 learning_rate_3e-4 | C | lr `3e-4` instead of `1e-3` | 20 / 20 | **0.615066** | 10m 50s | 9.7 MB | `runs/learning_rate_3e-4_maxvit` |
-| **v2 ensemble** | shared | 0.4 × baseline + 0.6 × 3e-4 logit average | — | **0.629206** | — | **141.7 MB final** | `runs/maxvit_ensemble` |
+| **v2 3-model ensemble** | shared | 0.6 × multilevel + 0.2 × baseline + 0.2 × 3e-4 | — | **0.642101** | — | **152.0 MB final** | `runs/maxvit_multilevel_ensemble` |
+| v2 multilevel single | teammate | `spatial_multilevel` features + 3e-4 | 19 / 20 | **0.635816** | 34m 19s | 9.9 MB | `runs/multilevel` |
+| v2 2-model ensemble | shared | 0.4 × baseline + 0.6 × 3e-4 logit average | — | **0.629206** | — | 141.7 MB final | `runs/maxvit_ensemble` |
 
 The v2 single-model final checkpoint (`runs/maxvit_tiny_512/model/final_model.pt`) is
-**131,611,077 bytes (125.5 MiB)**.  The ensemble final checkpoint
+**131,611,077 bytes (125.5 MiB)**.  The two-member spatial ensemble
 (`runs/maxvit_ensemble/model/final_model.pt`) is **141,696,735 bytes (141.7 MB / 135.1
-MiB)**, also under 200,000,000 bytes.  It stores one shared MaxViT encoder plus two
-bridge/decoder heads.  Validation inference uses encoder batch size 8; `predict.py`
-reads that from the config.
+MiB)**.  The three-member multilevel ensemble
+(`runs/maxvit_multilevel_ensemble/model/final_model.pt`) is **152,045,049 bytes
+(152.0 MB / 145.0 MiB)**.  All are under 200,000,000 bytes.  Validation inference uses
+encoder batch size 8; `predict.py` reads that from the config.
 
 ### v1 — EfficientNet-B0 encoder (historical, kept for comparison)
 
@@ -91,19 +94,53 @@ Observations for the report:
 
 With Q ≈ 0.3:
 
-| Quantity | Baseline | 3e-4 single | Ensemble |
-| --- | ---: | ---: | ---: |
-| P (v2 validation) | 0.612335 | 0.615066 | **0.629206** |
-| R = (P−0.3)/0.7 | 44.6% | 45.0% | **47.0%** |
-| Prediction points | 12/15 | 12/15 | **12/15** |
-| P needed for 15/15 (R > 50%) | 0.65 | 0.65 | 0.65 |
-| P needed to stay above 10/15 (R > 30%) | 0.51 | 0.51 | 0.51 |
+| Quantity | Baseline | 3e-4 single | Multilevel single | 3-model ensemble |
+| --- | ---: | ---: | ---: | ---: |
+| P (v2 validation) | 0.612335 | 0.615066 | 0.635816 | **0.642101** |
+| R = (P−0.3)/0.7 | 44.6% | 45.0% | 48.0% | **48.9%** |
+| Prediction points | 12/15 | 12/15 | 12/15 | **12/15** |
+| P needed for 15/15 (R > 50%) | 0.65 | 0.65 | 0.65 | 0.65 |
+| P needed to stay above 10/15 (R > 30%) | 0.51 | 0.51 | 0.51 | 0.51 |
 
-The ensemble has a comfortable margin above the 10-point boundary and is 0.021 below
-the 15-point boundary.  The hidden Test score may differ; treat these as validation
-estimates.
+The 3-model ensemble is only **0.008 below** the 15-point boundary (0.65), but still
+inside the 12-point band on validation.  The hidden Test score may differ; treat this
+as a validation estimate, not a guaranteed band.
 
-## v2 ensemble — highest validation score
+## v2 multilevel features and the 3-model ensemble
+
+The teammate's multi-level variant extracts the last **two** encoder stages, aligns the
+shallower stage to the deeper grid, and concatenates their channels:
+
+```text
+MaxViT stage 3 + stage 4 -> 256 tokens × 768 channels
+```
+
+A single multilevel model with lr 3e-4 reaches **0.635816** (best epoch 19/20, 34m 19s),
+which is already above every spatial single model.  The model is in
+`runs/multilevel/checkpoints/best.pt`; the config is
+`configs/exp_maxvit_multilevel.yaml`.
+
+The best result combines it with the two spatial models:
+
+| Member | Feature mode | Weight | Individual |
+| --- | --- | ---: | ---: |
+| multilevel (3e-4) | `spatial_multilevel` (768 ch) | 0.6 | 0.635816 |
+| spatial baseline (1e-3) | `spatial` (512 ch) | 0.2 | 0.612335 |
+| spatial 3e-4 | `spatial` (512 ch) | 0.2 | 0.615066 |
+| **3-model ensemble** | mixed | 1.0 | **0.642101** |
+
+The gain over the multilevel single is **+0.0063**.  Paired bootstrap over 2,500 images:
+95% CI **[+0.0019, +0.0107]**, paired t = 2.79; the ensemble wins 25.5%, ties 52.3%,
+loses 22.2%.  Weights were selected on validation.
+
+The exported checkpoint stores **one shared MaxViT encoder + three bridge/decoder
+heads** and is **152,045,049 bytes (145.0 MiB / 152.0 MB)**.  It was verified end-to-end:
+`predict.py --final-model runs/maxvit_multilevel_ensemble/model/final_model.pt`
+reproduces **0.642101** on all 2,500 validation images.  Inference takes about 3m 20s.
+
+## v2 spatial 2-model ensemble (second-best)
+
+The earlier two-member spatial ensemble remains available as a smaller alternative.
 
 The two best single models share the same frozen MaxViT encoder and vocabulary, but
 have different bridge/decoder weights:

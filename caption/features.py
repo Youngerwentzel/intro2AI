@@ -130,15 +130,23 @@ def validate_cache_meta(meta: dict, encoder: EncoderConfig) -> None:
         )
 
 
-def encode_visual_tokens(model, images: torch.Tensor, feature_mode: str) -> torch.Tensor:
-    """Use the same feature layout for cache construction and image inference."""
-    feature_maps = model(images)
+def feature_tokens_from_maps(feature_maps, feature_mode: str) -> torch.Tensor:
+    """Convert an encoder feature-map list to ``[B, positions, channels]`` tokens."""
     last = feature_maps[-1]
     if feature_mode == "spatial_multilevel":
+        if len(feature_maps) < 2:
+            raise ValueError("spatial_multilevel needs two encoder feature stages")
         # Align shallower detail to the deeper stage's grid and keep its channels.
         earlier = F.adaptive_avg_pool2d(feature_maps[-2], last.shape[-2:])
         last = torch.cat((last, earlier), dim=1)
+    elif feature_mode != "spatial":
+        raise ValueError(f"Unknown feature_mode {feature_mode!r}")
     return last.flatten(2).transpose(1, 2)
+
+
+def encode_visual_tokens(model, images: torch.Tensor, feature_mode: str) -> torch.Tensor:
+    """Use the same feature layout for cache construction and image inference."""
+    return feature_tokens_from_maps(model(images), feature_mode)
 
 
 # ---------------------------------------------------------------------------

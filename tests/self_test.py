@@ -32,7 +32,7 @@ from caption.data import (  # noqa: E402
     CaptionVocabulary,
     load_split,
 )
-from caption.ensemble import generate_ensemble  # noqa: E402
+from caption.ensemble import generate_ensemble, generate_ensemble_multifeature  # noqa: E402
 from caption.evaluator import MiniLMEvaluator  # noqa: E402
 from caption.model import CaptionModel  # noqa: E402
 from caption.pipeline import (  # noqa: E402
@@ -123,6 +123,27 @@ def check_ensemble(vocab_size: int = 25) -> None:
         assert ids
         assert all(token not in (BOS_ID, PAD_ID, EOS_ID, 3) for token in ids)
     print("[ok] two-model ensemble generation is non-empty and special-token free")
+
+    torch.manual_seed(2)
+    mixed_model = CaptionModel(
+        vocab_size=vocab_size,
+        encoder_dim=12,
+        d_model=32,
+        nhead=2,
+        num_layers=1,
+        dim_feedforward=64,
+        dropout=0.0,
+        max_seq_len=16,
+        max_img_tokens=16,
+    )
+    mixed = generate_ensemble_multifeature(
+        [models[0], mixed_model],
+        [0.6, 0.4],
+        [features, torch.randn(3, 9, 12)],
+        max_new_tokens=6,
+    )
+    assert len(mixed) == 3 and all(mixed)
+    print("[ok] mixed-feature ensemble generation is non-empty")
 
 
 def check_checkpoint(vocab: CaptionVocabulary) -> None:
