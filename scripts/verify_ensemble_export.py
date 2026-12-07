@@ -63,6 +63,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--weights", default="0.5,0.5", help="expected member weights")
     parser.add_argument("--data-root", default=None)
     parser.add_argument("--limit", type=int, default=0, help="images for the parity check (0 disables it)")
+    parser.add_argument("--reference-predictions", default=None,
+                        help="optional CSV from the scored run; report exact-match rate against it")
     parser.add_argument("--beam-size", type=int, default=3)
     parser.add_argument("--length-penalty", type=float, default=1.0)
     parser.add_argument("--device", default="cpu")
@@ -124,7 +126,12 @@ def main() -> int:
             Path(args.json_out).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         return 1 if failures and args.strict else 0
 
-    encoder = build_encoder(payload["encoder_name"], pretrained=False, device=args.device)
+    encoder = build_encoder(
+        payload["encoder_name"],
+        pretrained=False,
+        device=args.device,
+        feature_mode=payload.get("feature_mode", "spatial"),
+    )
     encoder.load_state_dict(payload["encoder_state"], strict=True)
     encoder.eval()
     models = []
@@ -162,10 +169,24 @@ def main() -> int:
                 sum(a == b for a, b in zip(probability, logit)) / len(probability), 4
             ),
         }
-        print("[parity] probability vs logit captions")
-        for index in range(min(5, len(probability))):
-            print(f"  prob : {probability[index]}")
-            print(f"  logit: {logit[index]}")
+        if args.reference_predictions:
+            import pandas as pd
+
+            reference = pd.read_csv(args.reference_predictions, encoding="utf-8-sig", dtype=str)
+            reference_map = dict(
+                zip(reference["image_id"], reference["description"].fillna("").astype(str))
+            )
+            ids = frame["image_id"].tolist()
+            matches = [reference_map.get(image_id) == text for image_id, text in zip(ids, probability)]
+            report["parity"]["reference_predictions"] = args.reference_predictions
+            report["parity"]["exact_match_rate_vs_reference"] = round(
+                sum(matches) / len(matches), 4
+            )
+            print(f"[parity] exact match vs scored CSV: {sum(matches)}/{len(matches)}")
+            for image_id, text, matched in zip(ids, probability, matches):
+                if not matched:
+                    print(f"  diff {image_id}: ours={text!r} scored={reference_map.get(image_id)!r}")
+                    break
 
     report["failures"] = failures
     report["ok"] = not failures

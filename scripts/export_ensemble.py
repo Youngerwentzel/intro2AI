@@ -52,6 +52,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--length-penalty", type=float, default=0.7, help="beam length penalty stored in the artifact")
     parser.add_argument("--output", default="runs/maxvit_ensemble/model/final_model.pt")
     parser.add_argument("--device", default="cpu")
+    parser.add_argument(
+        "--encoder-final-model",
+        default=None,
+        help="optional exported final_model.pt whose encoder_state is reused instead of "
+        "downloading the pretrained encoder (offline export)",
+    )
     parser.add_argument("--allow-encoder-mismatch", action="store_true")
     parser.add_argument("--force", action="store_true", help="overwrite an existing output")
     return parser.parse_args()
@@ -87,7 +93,18 @@ def main() -> int:
     print(f"[ensemble] B={path_b}")
     print(f"[ensemble] weights={weights} (A, B), method={args.method}")
 
-    encoder = build_encoder(cfg_a.encoder.name, pretrained=True, device=args.device)
+    if args.encoder_final_model:
+        source = torch.load(args.encoder_final_model, map_location="cpu", weights_only=False)
+        if source.get("encoder_name") != cfg_a.encoder.name:
+            raise SystemExit(
+                f"{args.encoder_final_model} has encoder {source.get('encoder_name')!r}, "
+                f"expected {cfg_a.encoder.name!r}"
+            )
+        encoder = build_encoder(cfg_a.encoder.name, pretrained=False, device=args.device)
+        encoder.load_state_dict(source["encoder_state"], strict=True)
+        print(f"[ensemble] encoder loaded from {args.encoder_final_model}")
+    else:
+        encoder = build_encoder(cfg_a.encoder.name, pretrained=True, device=args.device)
     current_hash = encoder_state_sha256(encoder)
     for label, checkpoint in (("A", ck_a), ("B", ck_b)):
         expected = checkpoint.get("feature_meta", {}).get("train_sha256")

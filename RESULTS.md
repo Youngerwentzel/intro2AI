@@ -224,3 +224,37 @@ reliably improve the B0 model, while changing the encoder did.
   schedule, or an ensemble of complete models.  None is guaranteed to reach 0.65.
 - Keep the Test split untouched until the final checkpoint and generation settings are
   frozen.
+
+---
+
+## Task C — independent verification (2026-12-07)
+
+All four seed-123 runs were re-scored from the delivered prediction CSVs with beam 3 /
+length penalty 1.0; every reported number reproduced exactly.
+
+| Candidate | Val MiniLM | Parameters |
+| --- | ---: | ---: |
+| 3e-4 multilevel single | **0.645581** | 2,582,667 |
+| 5e-4 multilevel single | **0.644931** | 2,582,667 |
+| gated cross-attention single | **0.654369** | 3,044,748 |
+| 0.5/0.5 probability ensemble | **0.655976** | 2 × 2,582,667 |
+
+Per-image (2,500 images): gated vs 3e-4 = +0.008788 (1,087 wins / 929 losses / 484 ties);
+ensemble vs gated = +0.001607 (996 / 1,028 / 476); ensemble vs 3e-4 = +0.010396
+(685 / 594 / 1,221). The ensemble mostly ties the single (1,221 identical captions).
+
+Hard set: the **85** validation images where both beam-3 singles score < 0.30.
+
+| Candidate | Mean on 85 | ≥ 0.30 |
+| --- | ---: | ---: |
+| 3e-4 single | 0.1720 | 0 / 85 |
+| 5e-4 single | 0.1763 | 0 / 85 |
+| gated single | **0.2647** | **26 / 85** |
+| 0.5/0.5 ensemble | 0.1896 | 9 / 85 (76 still below 0.30) |
+
+Export verification (0.5/0.5, `--method probability`, beam 3): **142,227,001 bytes**,
+member weights identical to the source checkpoints, method recorded as next-token
+probability average, and **8/8 exact match** against the scored ensemble CSV on a fixed
+subset. The default logit export does not reproduce the scored captions.
+
+Full report and artifacts (git-excluded): `analysis/c_report/`.
