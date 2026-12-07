@@ -283,39 +283,13 @@ class CaptionModel(nn.Module):
             raise ValueError("beam_size exceeds the number of allowed initial tokens")
         memory = memory.unsqueeze(1).expand(-1, beam_size, -1, -1)
         memory = memory.reshape(batch * beam_size, positions, width)
-        tokens = torch.full((batch, beam_size, 1), bos_id, dtype=torch.long, device=device)
-        scores = torch.full((batch, beam_size), -torch.inf, device=device)
-        scores[:, 0] = 0
-        lengths = torch.zeros((batch, beam_size), dtype=torch.long, device=device)
-        finished = torch.zeros_like(lengths, dtype=torch.bool)
-        for step in range(max_new_tokens):
-            log_probs = self.decoder(memory, tokens.flatten(0, 1))[:, -1].float().log_softmax(-1)
-            log_probs = log_probs.reshape(batch, beam_size, vocab)
-            log_probs[..., [bos_id, pad_id]] = -torch.inf
-            if forbid_unk:
-                log_probs[..., unk_id] = -torch.inf
-            if step < min_new_tokens:
-                log_probs[..., eos_id] = -torch.inf
-            # Completed hypotheses retain their score and length.
-            log_probs = log_probs.masked_fill(finished.unsqueeze(-1), -torch.inf)
-            log_probs[..., eos_id] = torch.where(finished, 0.0, log_probs[..., eos_id])
-            candidates = scores.unsqueeze(-1) + log_probs
-            next_lengths = lengths + (~finished).long()
-            penalty = ((5 + next_lengths.float()) / 6).pow(length_penalty)
-            ranked = (candidates / penalty.unsqueeze(-1)).flatten(1)
-            choices = ranked.topk(beam_size, dim=1).indices
-            parents = choices // vocab
-            next_ids = choices % vocab
-            scores = candidates.flatten(1).gather(1, choices)
-            lengths = next_lengths.gather(1, parents)
-            finished = finished.gather(1, parents) | next_ids.eq(eos_id)
-            prefix = tokens.gather(1, parents.unsqueeze(-1).expand(-1, -1, tokens.size(-1)))
-            tokens = torch.cat((prefix, next_ids.unsqueeze(-1)), dim=-1)
-            if finished.all():
-                break
+        def next_log_probs(tokens):
+            return self.decoder(memory, tokens)[:, -1].float().log_softmax(-1)
 
-        return [[token for token in sequence[1:] if token != eos_id]
-                for sequence in tokens[:, 0].tolist()]
+        return search_beam(
+            next_log_probs, batch, device, vocab, beam_size, bos_id, eos_id, pad_id,
+            unk_id, max_new_tokens, min_new_tokens, forbid_unk, length_penalty,
+        )
 
     # -- helpers ------------------------------------------------------------
     def trainable_parameters(self):
@@ -326,6 +300,47 @@ class CaptionModel(nn.Module):
 
     def config_dict(self) -> dict:
         return dict(self.architecture)
+
+
+def search_beam(
+    next_log_probs, batch, device, vocab, beam_size, bos_id, eos_id, pad_id,
+    unk_id, max_new_tokens, min_new_tokens, forbid_unk, length_penalty,
+) -> list[list[int]]:
+    """Rank beam candidates using next-token log probabilities from a scorer."""
+    tokens = torch.full((batch, beam_size, 1), bos_id, dtype=torch.long, device=device)
+    scores = torch.full((batch, beam_size), -torch.inf, device=device)
+    scores[:, 0] = 0
+    lengths = torch.zeros((batch, beam_size), dtype=torch.long, device=device)
+    finished = torch.zeros_like(lengths, dtype=torch.bool)
+    for step in range(max_new_tokens):
+        log_probs = next_log_probs(tokens.flatten(0, 1))
+        log_probs = log_probs.reshape(batch, beam_size, vocab)
+        log_probs[..., [bos_id, pad_id]] = -torch.inf
+        if forbid_unk:
+            log_probs[..., unk_id] = -torch.inf
+        if step < min_new_tokens:
+            log_probs[..., eos_id] = -torch.inf
+        # Completed hypotheses retain their score and length.
+        log_probs = log_probs.masked_fill(finished.unsqueeze(-1), -torch.inf)
+        log_probs[..., eos_id] = torch.where(finished, 0.0, log_probs[..., eos_id])
+        candidates = scores.unsqueeze(-1) + log_probs
+        next_lengths = lengths + (~finished).long()
+        penalty = ((5 + next_lengths.float()) / 6).pow(length_penalty)
+        ranked = (candidates / penalty.unsqueeze(-1)).flatten(1)
+        choices = ranked.topk(beam_size, dim=1).indices
+        parents = choices // vocab
+        next_ids = choices % vocab
+        scores = candidates.flatten(1).gather(1, choices)
+        lengths = next_lengths.gather(1, parents)
+        finished = finished.gather(1, parents) | next_ids.eq(eos_id)
+        prefix = tokens.gather(1, parents.unsqueeze(-1).expand(-1, -1, tokens.size(-1)))
+        tokens = torch.cat((prefix, next_ids.unsqueeze(-1)), dim=-1)
+        if finished.all():
+            break
+
+    return [[token for token in sequence[1:] if token != eos_id]
+            for sequence in tokens[:, 0].tolist()]
+
 
 
 def build_model_from_architecture(architecture: dict, device: torch.device | str = "cpu") -> CaptionModel:
