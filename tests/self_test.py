@@ -146,6 +146,56 @@ def check_ensemble(vocab_size: int = 25) -> None:
     print("[ok] mixed-feature ensemble generation is non-empty")
 
 
+def check_gated_model(vocab_size: int = 25) -> None:
+    from caption.ensemble_equal_weight import generate_equal_weight_beam
+    from caption.model import build_model_from_architecture
+
+    torch.manual_seed(0)
+    model = CaptionModel(
+        vocab_size=vocab_size,
+        encoder_dim=12,
+        d_model=32,
+        nhead=2,
+        num_layers=2,
+        dim_feedforward=64,
+        dropout=0.0,
+        max_seq_len=16,
+        max_img_tokens=16,
+        cross_attention="gated_two_stage",
+        stage_channels=[8, 4],
+    )
+    features = torch.randn(3, 9, 12)
+    tokens = torch.tensor([[BOS_ID, 5, 6, EOS_ID], [BOS_ID, 7, EOS_ID, PAD_ID]])
+    logits = model(features[:2], tokens)
+    assert logits.shape == (2, 4, vocab_size) and torch.isfinite(logits).all()
+
+    deep, shallow = model.encode_visual_stages(features)
+    assert deep.shape == (3, 9, 32) and shallow.shape == (3, 9, 32)
+    assert torch.count_nonzero(model.decoder.final_layer.gate.weight) == 0
+    assert torch.count_nonzero(model.decoder.final_layer.gate.bias) == 0
+
+    greedy = model.generate(features[:2], max_new_tokens=6, min_new_tokens=1)
+    beam = model.generate(
+        features[:2], max_new_tokens=6, min_new_tokens=1, beam_size=3, length_penalty=1.0
+    )
+    for ids in greedy + beam:
+        assert ids, "generation must not be empty"
+        assert all(token not in (BOS_ID, PAD_ID, EOS_ID, 3) for token in ids)
+
+    clone = build_model_from_architecture(model.config_dict())
+    clone.load_state_dict(model.state_dict())
+    clone.eval()
+    model.eval()
+    with torch.no_grad():
+        torch.testing.assert_close(model(features[:2], tokens), clone(features[:2], tokens))
+
+    pair = generate_equal_weight_beam(
+        [model, clone], features[:2], beam_size=2, length_penalty=1.0, max_new_tokens=6
+    )
+    assert len(pair) == 2 and all(pair)
+    print("[ok] gated two-stage cross-attention: forward/greedy/beam/ensemble, gate=0.5")
+
+
 def check_checkpoint(vocab: CaptionVocabulary) -> None:
     torch.manual_seed(0)
     model = CaptionModel(
@@ -253,6 +303,7 @@ def main() -> int:
     check_config()
     vocab = check_vocabulary()
     check_model()
+    check_gated_model()
     check_ensemble()
     check_checkpoint(vocab)
     check_prediction_csv()

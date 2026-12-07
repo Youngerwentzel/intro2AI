@@ -69,6 +69,14 @@ class ModelConfig:
     dropout: float = 0.1
     # "linear_ln_dropout" (baseline), "linear_ln", or "linear".
     bridge: str = "linear_ln_dropout"
+    # "single" reads the fused memory in every block (baseline). "gated_two_stage"
+    # keeps the fused memory for the early blocks but makes the final block read the
+    # final-stage and penultimate-stage tokens through two separate cross-attention
+    # paths, mixed by a learned per-position gate (experiment B).
+    cross_attention: str = "single"
+    # Encoder channels of [final stage, penultimate stage]; required and summing to
+    # encoder_dim when cross_attention == "gated_two_stage".
+    stage_channels: list[int] | None = None
     max_seq_len: int = 40
     max_img_tokens: int = 256
 
@@ -162,6 +170,27 @@ class ExperimentConfig:
             raise ValueError(
                 "model.bridge must be 'linear', 'linear_ln', or 'linear_ln_dropout', "
                 f"got {self.model.bridge!r}"
+            )
+        if self.model.cross_attention not in {"single", "gated_two_stage"}:
+            raise ValueError(
+                "model.cross_attention must be 'single' or 'gated_two_stage', "
+                f"got {self.model.cross_attention!r}"
+            )
+        if self.model.cross_attention == "gated_two_stage":
+            channels = self.model.stage_channels
+            if not isinstance(channels, list) or len(channels) != 2 or any(int(c) <= 0 for c in channels):
+                raise ValueError(
+                    "model.stage_channels must be [final_stage_channels, "
+                    f"penultimate_stage_channels] with two positive integers, got {channels!r}"
+                )
+            if sum(int(c) for c in channels) != int(self.model.encoder_dim):
+                raise ValueError(
+                    "model.stage_channels must sum to model.encoder_dim: "
+                    f"{channels} vs {self.model.encoder_dim}"
+                )
+        elif self.model.stage_channels is not None:
+            raise ValueError(
+                "model.stage_channels is only valid when cross_attention == 'gated_two_stage'"
             )
         if self.model.d_model % self.model.nhead:
             raise ValueError("model.d_model must be divisible by model.nhead")

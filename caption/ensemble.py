@@ -56,6 +56,10 @@ def generate_ensemble_multifeature(
             model.encode_visual(features)
             for model, features in zip(models, features_list)
         ]
+        stage_memories = [
+            model.encode_visual_stages(features)
+            for model, features in zip(models, features_list)
+        ]
         batch = features_list[0].shape[0]
         if any(features.shape[0] != batch for features in features_list):
             raise ValueError("All ensemble feature tensors must have the same batch size")
@@ -71,15 +75,15 @@ def generate_ensemble_multifeature(
                 length, length, dtype=torch.bool, device=device
             ).triu(1)
             logits = 0.0
-            for model, memory, weight in zip(models, memories, weights):
+            for model, memory, stages, weight in zip(models, memories, stage_memories, weights):
                 if weight == 0:
                     continue
                 target = (
                     model.decoder.token_embedding(tokens)
                     + model.decoder.position_embedding(positions)
                 )
-                hidden = model.decoder.transformer(
-                    target, memory, tgt_mask=causal_mask
+                hidden = model.decoder.decode_hidden(
+                    target, memory, stages, tgt_mask=causal_mask
                 )
                 logits = logits + weight * model.decoder.output(hidden[:, -1, :])
             logits = logits / total_weight

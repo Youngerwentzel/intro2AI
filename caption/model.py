@@ -50,6 +50,85 @@ class VisualBridge(nn.Module):
         return self.projection(features)
 
 
+class GatedCrossAttentionLayer(nn.Module):
+    """Final decoder block with one cross-attention path per visual stage.
+
+    The fused memory still feeds the early blocks; this block instead attends to the
+    projected final-stage tokens (``deep``) and the projected intermediate-stage
+    tokens (``mid``) separately. The two attended summaries are mixed by a learned
+    gate per text position, ``sigmoid(W [query, mid, deep] + b)``, initialised to
+    exactly 0.5 so training starts from the average of both paths instead of
+    favouring one. The gate multiplies the intermediate context and ``1 - g`` the
+    final-stage context, so ``g`` is the weight on local detail.
+    """
+
+    def __init__(self, d_model: int, nhead: int, dim_feedforward: int, dropout: float):
+        super().__init__()
+        self.self_attn = nn.MultiheadAttention(
+            d_model, nhead, dropout=dropout, batch_first=True
+        )
+        self.deep_attn = nn.MultiheadAttention(
+            d_model, nhead, dropout=dropout, batch_first=True
+        )
+        self.mid_attn = nn.MultiheadAttention(
+            d_model, nhead, dropout=dropout, batch_first=True
+        )
+        self.linear1 = nn.Linear(d_model, dim_feedforward)
+        self.linear2 = nn.Linear(dim_feedforward, d_model)
+        self.norm1 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+        self.norm3 = nn.LayerNorm(d_model)
+        self.dropout = nn.Dropout(dropout)
+        self.dropout1 = nn.Dropout(dropout)
+        self.dropout2 = nn.Dropout(dropout)
+        self.dropout3 = nn.Dropout(dropout)
+        self.gate = nn.Linear(3 * d_model, 1)
+        self.activation = nn.GELU()
+        self._reset_parameters()
+
+    def _reset_parameters(self) -> None:
+        for module in self.modules():
+            if isinstance(module, nn.Linear):
+                nn.init.xavier_uniform_(module.weight)
+                if module.bias is not None:
+                    nn.init.zeros_(module.bias)
+            elif isinstance(module, nn.LayerNorm):
+                nn.init.ones_(module.weight)
+                nn.init.zeros_(module.bias)
+        # sigmoid(0) == 0.5: the two stages start with equal weight.
+        nn.init.zeros_(self.gate.weight)
+        nn.init.zeros_(self.gate.bias)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        deep_memory: torch.Tensor,
+        mid_memory: torch.Tensor,
+        *,
+        tgt_mask: torch.Tensor | None = None,
+        tgt_key_padding_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        x = self.norm1(x)
+        x = x + self.dropout1(
+            self.self_attn(
+                x,
+                x,
+                x,
+                attn_mask=tgt_mask,
+                key_padding_mask=tgt_key_padding_mask,
+                need_weights=False,
+            )[0]
+        )
+        query = self.norm2(x)
+        deep = self.deep_attn(query, deep_memory, deep_memory, need_weights=False)[0]
+        mid = self.mid_attn(query, mid_memory, mid_memory, need_weights=False)[0]
+        gate = torch.sigmoid(self.gate(torch.cat((query, mid, deep), dim=-1)))
+        x = x + self.dropout2(gate * mid + (1.0 - gate) * deep)
+        x = self.norm3(x)
+        x = x + self.dropout3(self.linear2(self.dropout(self.activation(self.linear1(x)))))
+        return x
+
+
 class CaptionDecoder(nn.Module):
     """Pre-LN Transformer decoder over token embeddings, cross-attending to visual memory."""
 
@@ -63,19 +142,23 @@ class CaptionDecoder(nn.Module):
         dropout: float = 0.1,
         max_seq_len: int = 40,
         pad_idx: int = PAD_ID,
+        cross_attention: str = "single",
     ):
         super().__init__()
         if d_model % nhead:
             raise ValueError("d_model must be divisible by nhead")
+        if cross_attention not in {"single", "gated_two_stage"}:
+            raise ValueError(f"Unknown cross_attention mode {cross_attention!r}")
         self.d_model = d_model
         self.max_seq_len = max_seq_len
         self.pad_idx = pad_idx
+        self.cross_attention = cross_attention
 
         self.token_embedding = nn.Embedding(vocab_size, d_model, padding_idx=pad_idx)
         self.position_embedding = nn.Embedding(max_seq_len, d_model)
         self.dropout = nn.Dropout(dropout)
 
-        layer = nn.TransformerDecoderLayer(
+        layer_kwargs = dict(
             d_model=d_model,
             nhead=nhead,
             dim_feedforward=dim_feedforward,
@@ -84,10 +167,30 @@ class CaptionDecoder(nn.Module):
             batch_first=True,
             norm_first=True,
         )
-        self.transformer = nn.TransformerDecoder(layer, num_layers=num_layers)
+        if cross_attention == "single":
+            layer = nn.TransformerDecoderLayer(**layer_kwargs)
+            self.transformer = nn.TransformerDecoder(layer, num_layers=num_layers)
+            self.early_layers = None
+            self.final_layer = None
+            self.final_norm = None
+        else:
+            # Early blocks keep the fused memory; only the last block reads the two
+            # stages through separate paths.
+            self.transformer = None
+            self.early_layers = nn.ModuleList(
+                [nn.TransformerDecoderLayer(**layer_kwargs) for _ in range(num_layers - 1)]
+            )
+            self.final_layer = GatedCrossAttentionLayer(
+                d_model, nhead, dim_feedforward, dropout
+            )
+            self.final_norm = nn.LayerNorm(d_model)
         self.output = nn.Linear(d_model, vocab_size)
 
         self._reset_parameters(vocab_size, pad_idx)
+        if self.final_layer is not None:
+            # The generic reset above would re-initialise the gate; keep exactly 0.5.
+            nn.init.zeros_(self.final_layer.gate.weight)
+            nn.init.zeros_(self.final_layer.gate.bias)
 
     def _reset_parameters(self, vocab_size: int, pad_idx: int) -> None:
         for module in self.modules():
@@ -107,7 +210,51 @@ class CaptionDecoder(nn.Module):
         # bool mask: True means "not allowed"; same dtype as the padding mask.
         return torch.ones(length, length, dtype=torch.bool, device=device).triu(1)
 
-    def forward(self, memory: torch.Tensor, input_tokens: torch.Tensor) -> torch.Tensor:
+    def decode_hidden(
+        self,
+        target: torch.Tensor,
+        memory: torch.Tensor,
+        stage_memories: tuple[torch.Tensor, torch.Tensor] | None = None,
+        *,
+        tgt_mask: torch.Tensor | None = None,
+        tgt_key_padding_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Run the decoder blocks. Gated mode needs ``(deep, mid)`` memories."""
+        if self.cross_attention == "single":
+            return self.transformer(
+                target,
+                memory,
+                tgt_mask=tgt_mask,
+                tgt_key_padding_mask=tgt_key_padding_mask,
+            )
+        if stage_memories is None:
+            raise ValueError(
+                "gated_two_stage decoder requires (deep, mid) stage memories"
+            )
+        deep_memory, mid_memory = stage_memories
+        hidden = target
+        for layer in self.early_layers:
+            hidden = layer(
+                hidden,
+                memory,
+                tgt_mask=tgt_mask,
+                tgt_key_padding_mask=tgt_key_padding_mask,
+            )
+        hidden = self.final_layer(
+            hidden,
+            deep_memory,
+            mid_memory,
+            tgt_mask=tgt_mask,
+            tgt_key_padding_mask=tgt_key_padding_mask,
+        )
+        return self.final_norm(hidden)
+
+    def forward(
+        self,
+        memory: torch.Tensor,
+        input_tokens: torch.Tensor,
+        stage_memories: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         if input_tokens.ndim != 2:
             raise ValueError(f"input_tokens must be [B, T], got {tuple(input_tokens.shape)}")
         batch, length = input_tokens.shape
@@ -120,9 +267,10 @@ class CaptionDecoder(nn.Module):
             self.token_embedding(input_tokens) + self.position_embedding(positions)
         )
         padding_mask = input_tokens.eq(self.pad_idx)
-        hidden = self.transformer(
+        hidden = self.decode_hidden(
             target,
             memory,
+            stage_memories,
             tgt_mask=self._causal_mask(length, input_tokens.device),
             tgt_key_padding_mask=padding_mask,
         )
@@ -145,15 +293,41 @@ class CaptionModel(nn.Module):
         max_seq_len: int = 40,
         max_img_tokens: int = 196,
         pad_idx: int = PAD_ID,
+        cross_attention: str = "single",
+        stage_channels: list[int] | None = None,
     ):
         super().__init__()
+        if cross_attention not in {"single", "gated_two_stage"}:
+            raise ValueError(f"Unknown cross_attention mode {cross_attention!r}")
         self.encoder_dim = int(encoder_dim)
         self.d_model = int(d_model)
         self.max_seq_len = int(max_seq_len)
         self.pad_idx = int(pad_idx)
+        self.cross_attention = cross_attention
         self.bridge = VisualBridge(encoder_dim, d_model, kind=bridge, dropout=dropout)
         self.image_position_embedding = nn.Embedding(max_img_tokens, d_model)
         nn.init.normal_(self.image_position_embedding.weight, mean=0.0, std=0.02)
+        if cross_attention == "gated_two_stage":
+            if not isinstance(stage_channels, (list, tuple)) or len(stage_channels) != 2:
+                raise ValueError(
+                    "gated_two_stage needs stage_channels=[final, penultimate]"
+                )
+            self.stage_channels = [int(channel) for channel in stage_channels]
+            if sum(self.stage_channels) != self.encoder_dim:
+                raise ValueError(
+                    f"stage_channels {self.stage_channels} do not sum to "
+                    f"encoder_dim {self.encoder_dim}"
+                )
+            self.deep_projection = VisualBridge(
+                self.stage_channels[0], d_model, kind=bridge, dropout=dropout
+            )
+            self.mid_projection = VisualBridge(
+                self.stage_channels[1], d_model, kind=bridge, dropout=dropout
+            )
+        else:
+            self.stage_channels = None
+            self.deep_projection = None
+            self.mid_projection = None
         self.decoder = CaptionDecoder(
             vocab_size=vocab_size,
             d_model=d_model,
@@ -163,6 +337,7 @@ class CaptionModel(nn.Module):
             dropout=dropout,
             max_seq_len=max_seq_len,
             pad_idx=pad_idx,
+            cross_attention=cross_attention,
         )
         # Make the architecture easy to reconstruct from a checkpoint.
         self.architecture = {
@@ -177,6 +352,8 @@ class CaptionModel(nn.Module):
             "max_seq_len": int(max_seq_len),
             "max_img_tokens": int(max_img_tokens),
             "pad_idx": int(pad_idx),
+            "cross_attention": cross_attention,
+            "stage_channels": self.stage_channels,
         }
 
     # -- visual memory ------------------------------------------------------
@@ -188,9 +365,33 @@ class CaptionModel(nn.Module):
         memory = self.bridge(features)
         return memory + self.image_position_embedding(positions).unsqueeze(0)
 
+    def encode_visual_stages(
+        self, features: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Project the two cached stages separately for the gated final block.
+
+        The cache stores channels as ``[final stage, penultimate stage]``; the split
+        point is the recorded final-stage channel count. Returns ``None`` for the
+        baseline ``single`` architecture.
+        """
+        if self.deep_projection is None:
+            return None
+        if features.ndim != 3 or features.shape[-1] != self.encoder_dim:
+            raise ValueError(
+                f"Gated model expects [B, S, {self.encoder_dim}] features, "
+                f"got {tuple(features.shape)}"
+            )
+        positions = torch.arange(features.shape[1], device=features.device)
+        position = self.image_position_embedding(positions).unsqueeze(0)
+        deep_channels = self.stage_channels[0]
+        deep = self.deep_projection(features[..., :deep_channels])
+        mid = self.mid_projection(features[..., deep_channels:])
+        return deep + position, mid + position
+
     # -- training / scoring forward ----------------------------------------
     def forward(self, features: torch.Tensor, input_tokens: torch.Tensor) -> torch.Tensor:
-        return self.decoder(self.encode_visual(features), input_tokens)
+        memory = self.encode_visual(features)
+        return self.decoder(memory, input_tokens, self.encode_visual_stages(features))
 
     # -- greedy generation --------------------------------------------------
     @torch.no_grad()
@@ -221,11 +422,12 @@ class CaptionModel(nn.Module):
             if beam_size > 1 and not isfinite(length_penalty):
                 raise ValueError("length_penalty must be finite")
             memory = self.encode_visual(features)
+            stage_memories = self.encode_visual_stages(features)
             if beam_size < 1:
                 raise ValueError("beam_size must be positive")
             if beam_size > 1:
                 return self._generate_beam(
-                    memory, beam_size, bos_id, eos_id, pad_id, unk_id,
+                    memory, stage_memories, beam_size, bos_id, eos_id, pad_id, unk_id,
                     max_new_tokens, min_new_tokens, forbid_unk, length_penalty,
                 )
             batch = memory.shape[0]
@@ -238,9 +440,10 @@ class CaptionModel(nn.Module):
                 length = tokens.shape[1]
                 positions = torch.arange(length, device=device).unsqueeze(0)
                 target = self.decoder.token_embedding(tokens) + self.decoder.position_embedding(positions)
-                hidden = self.decoder.transformer(
+                hidden = self.decoder.decode_hidden(
                     target,
                     memory,
+                    stage_memories,
                     tgt_mask=self.decoder._causal_mask(length, device),
                 )
                 logits = self.decoder.output(hidden[:, -1, :]).clone()
@@ -272,7 +475,7 @@ class CaptionModel(nn.Module):
             self.train(was_training)
 
     def _generate_beam(
-        self, memory, beam_size, bos_id, eos_id, pad_id, unk_id,
+        self, memory, stage_memories, beam_size, bos_id, eos_id, pad_id, unk_id,
         max_new_tokens, min_new_tokens, forbid_unk, length_penalty,
     ) -> list[list[int]]:
         """Keep the top sequences by length-adjusted log probability."""
@@ -283,8 +486,16 @@ class CaptionModel(nn.Module):
             raise ValueError("beam_size exceeds the number of allowed initial tokens")
         memory = memory.unsqueeze(1).expand(-1, beam_size, -1, -1)
         memory = memory.reshape(batch * beam_size, positions, width)
+        if stage_memories is not None:
+            stage_memories = tuple(
+                stage.unsqueeze(1)
+                .expand(-1, beam_size, -1, -1)
+                .reshape(batch * beam_size, positions, width)
+                for stage in stage_memories
+            )
+
         def next_log_probs(tokens):
-            return self.decoder(memory, tokens)[:, -1].float().log_softmax(-1)
+            return self.decoder(memory, tokens, stage_memories)[:, -1].float().log_softmax(-1)
 
         return search_beam(
             next_log_probs, batch, device, vocab, beam_size, bos_id, eos_id, pad_id,
@@ -373,5 +584,7 @@ def describe_model(model: CaptionModel) -> str:
         f"layers={model.architecture['num_layers']} "
         f"d_model={model.architecture['d_model']} "
         f"heads={model.architecture['nhead']} "
+        f"cross_attn={model.architecture['cross_attention']} "
         f"params={total / 1e6:.2f}M"
     )
+

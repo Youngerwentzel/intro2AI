@@ -224,3 +224,36 @@ reliably improve the B0 model, while changing the encoder did.
   schedule, or an ensemble of complete models.  None is guaranteed to reach 0.65.
 - Keep the Test split untouched until the final checkpoint and generation settings are
   frozen.
+
+---
+
+## Experiment B (revised) — gated two-stage cross-attention
+
+Status: **implemented and unit-verified; full-validation run pending** (needs the
+existing `spatial_multilevel` cache and a GPU — this laptop is CPU-only).
+
+- Config: `configs/exp_gated_cross_attn.yaml` (MaxViT multilevel features,
+  `cross_attention: gated_two_stage`, `stage_channels: [512, 256]`, seed 123, lr 3e-4).
+- Cache layout unchanged: `[N, 256, 768]`, channels ordered **final stage (512)** then
+  **penultimate stage (256)**. No new cache is built, so the comparison isolates the
+  attention change.
+- Model: early decoder blocks keep the fused-bridge memory; only the final block
+  replaces its single cross-attention with two paths (one per stage), each projected to
+  `d_model=256`. The gate is `sigmoid(W [query, mid_context, deep_context] + b)` per
+  text position, initialised to 0.5, and mixes `g * mid_context + (1 - g) *
+  deep_context`.
+- Checkpoint compatibility: `cross_attention` and `stage_channels` are stored in the
+  architecture dict, so `predict.py`, `predict_multilevel.py` and `export_model.py`
+  rebuild the same path. Baseline `single` models keep their original state-dict keys.
+- Verification: `tests/self_test.py` covers forward, greedy, beam 3, the two-model
+  equal-weight beam ensemble, and checkpoint reload for the gated model.
+- Cost at production shapes (batch 4, CPU): **3,045,260 parameters** vs 2,582,667 for
+  the multilevel single (2 layers); forward ≈84 ms vs ≈54 ms.
+- Run: `python scripts/train.py --config configs/exp_gated_cross_attn.yaml`, then score
+  validation with `--beam-size 3 --length-penalty 1.0`.
+- Comparison target: the strongest existing single model **0.645581** (seed 123,
+  beam 3, length penalty 1.0).
+- Targeted checks after training: `validation_02153` (person with a backpack on the
+  street, not the red car in the background) and `validation_00558` (distant person,
+  pose and photo-taking action), plus the fixed set of 85 validation images on which
+  both single models scored below 0.30.

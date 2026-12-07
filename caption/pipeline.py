@@ -105,6 +105,14 @@ def build_model(
     num_positions: int,
     device: torch.device | str,
 ) -> CaptionModel:
+    if cfg.model.cross_attention == "gated_two_stage":
+        channels = cfg.model.stage_channels
+        if not channels or sum(int(c) for c in channels) != int(encoder_dim):
+            raise ValueError(
+                "gated_two_stage stage_channels "
+                f"{cfg.model.stage_channels} do not match the cached feature width "
+                f"{encoder_dim}; rebuild the cache or fix configs/exp_gated_cross_attn.yaml"
+            )
     model = CaptionModel(
         vocab_size=vocabulary_size,
         encoder_dim=encoder_dim,
@@ -116,6 +124,8 @@ def build_model(
         bridge=cfg.model.bridge,
         max_seq_len=cfg.model.max_seq_len,
         max_img_tokens=max(cfg.model.max_img_tokens, num_positions),
+        cross_attention=cfg.model.cross_attention,
+        stage_channels=cfg.model.stage_channels,
     )
     return model.to(device)
 

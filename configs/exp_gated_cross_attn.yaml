@@ -1,0 +1,74 @@
+# Experiment B (Member B): gated two-stage cross-attention in the final decoder block.
+#
+# Identical to configs/exp_maxvit_multilevel.yaml except:
+#   * model.cross_attention: gated_two_stage
+#   * model.stage_channels: [512, 256]  (cache order: final stage, then penultimate)
+#   * final block: gate = sigmoid(W [query, mid, deep] + b), init 0.5, g weights mid
+#   * train.seed / seed: 123            (shared evaluation contract)
+#
+# The existing spatial_multilevel cache is reused unchanged: only the final decoder
+# block changes, so the comparison against the 2-layer multilevel baseline measures
+# the attention change independently of the encoder features.
+name: gated_cross_attn
+output_dir: runs/gated_cross_attn
+
+# auto | mps | cuda | cpu.
+device: auto
+
+data_root: null
+
+data:
+  train_labels: Training_Labels.csv
+  val_labels: Validation_Labels.csv
+  train_dir: Training
+  val_dir: Validation
+  test_dir: Test
+  max_len: 36
+  min_freq: 2
+
+encoder:
+  name: maxvit_tiny_tf_512.in1k
+  pretrained: true
+  feature_mode: spatial_multilevel   # [512 + 256, 16, 16] -> [256, 768] tokens
+  image_size: 512
+  batch_size: 8
+  cache_dir: features
+  dtype: float16
+
+model:
+  encoder_dim: 768
+  d_model: 256
+  nhead: 4
+  num_layers: 2
+  dim_feedforward: 512
+  dropout: 0.25
+  bridge: linear_ln_dropout
+  cross_attention: gated_two_stage
+  stage_channels: [512, 256]
+  max_seq_len: 40
+  max_img_tokens: 256
+
+train:
+  batch_size: 32
+  epochs: 20
+  lr: 0.0003
+  weight_decay: 0.05
+  grad_clip: 1.0
+  warmup_steps: 100
+  label_smoothing: 0.1
+  seed: 123
+  patience: 4
+  min_delta: 0.0001
+  val_every: 1
+  num_workers: 0
+
+generation:
+  strategy: greedy
+  max_new_tokens: 25
+  min_new_tokens: 1
+  forbid_unk: true
+
+eval:
+  model_dir: Text_Embedding_Model
+  batch_size: 2
+  max_length: 64
