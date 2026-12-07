@@ -116,6 +116,8 @@ def build_model(
         bridge=cfg.model.bridge,
         max_seq_len=cfg.model.max_seq_len,
         max_img_tokens=max(cfg.model.max_img_tokens, num_positions),
+        cross_attention=cfg.model.cross_attention,
+        deep_feature_dim=cfg.model.deep_feature_dim,
     )
     return model.to(device)
 

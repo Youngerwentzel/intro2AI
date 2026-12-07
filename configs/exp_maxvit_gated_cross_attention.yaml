@@ -1,0 +1,55 @@
+data:
+  max_len: 36
+  min_freq: 2
+  test_dir: Test
+  train_dir: Training
+  train_labels: Training_Labels.csv
+  val_dir: Validation
+  val_labels: Validation_Labels.csv
+data_root: null
+device: auto
+encoder:
+  batch_size: 8
+  cache_dir: features
+  dtype: float16
+  feature_mode: spatial_multilevel
+  image_size: 512
+  name: maxvit_tiny_tf_512.in1k
+  pretrained: true
+eval:
+  batch_size: 2
+  max_length: 64
+  model_dir: Text_Embedding_Model
+generation:
+  forbid_unk: true
+  max_new_tokens: 25
+  min_new_tokens: 1
+  strategy: greedy
+model:
+  bridge: linear_ln_dropout
+  d_model: 256
+  dim_feedforward: 512
+  dropout: 0.25
+  encoder_dim: 768
+  cross_attention: gated_multilevel
+  deep_feature_dim: 512
+  max_img_tokens: 256
+  max_seq_len: 40
+  nhead: 4
+  num_layers: 2
+name: maxvit_gated_cross_attention_lr_3e-4_seed123_4060
+output_dir: runs/maxvit_gated_cross_attention_lr_3e-4_seed123_4060
+seed: 123
+train:
+  batch_size: 32
+  epochs: 20
+  grad_clip: 1.0
+  label_smoothing: 0.1
+  lr: 0.0003
+  min_delta: 0.0001
+  num_workers: 0
+  patience: 4
+  seed: 123
+  val_every: 1
+  warmup_steps: 100
+  weight_decay: 0.05

@@ -71,6 +71,9 @@ class ModelConfig:
     bridge: str = "linear_ln_dropout"
     max_seq_len: int = 40
     max_img_tokens: int = 256
+    cross_attention: str = "standard"
+    # Width of the final-stage slice at the front of the multilevel cache.
+    deep_feature_dim: int | None = None
 
 
 @dataclass
@@ -163,6 +166,14 @@ class ExperimentConfig:
                 "model.bridge must be 'linear', 'linear_ln', or 'linear_ln_dropout', "
                 f"got {self.model.bridge!r}"
             )
+        if self.model.cross_attention not in {"standard", "gated_multilevel"}:
+            raise ValueError("model.cross_attention must be 'standard' or 'gated_multilevel'")
+        if self.model.cross_attention == "gated_multilevel":
+            if self.encoder.feature_mode != "spatial_multilevel":
+                raise ValueError("Gated attention requires encoder.feature_mode='spatial_multilevel'")
+            deep_dim = self.model.deep_feature_dim
+            if not isinstance(deep_dim, int) or not 0 < deep_dim < self.model.encoder_dim:
+                raise ValueError("Gated attention requires 0 < model.deep_feature_dim < model.encoder_dim")
         if self.model.d_model % self.model.nhead:
             raise ValueError("model.d_model must be divisible by model.nhead")
         if self.model.num_layers < 1:

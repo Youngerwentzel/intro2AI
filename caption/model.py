@@ -50,6 +50,42 @@ class VisualBridge(nn.Module):
         return self.projection(features)
 
 
+class GatedCrossAttentionLayer(nn.TransformerDecoderLayer):
+    """Pre-norm decoder layer that reads the two aligned MaxViT stages separately."""
+
+    def __init__(self, d_model: int, nhead: int, dim_feedforward: int, dropout: float):
+        super().__init__(
+            d_model, nhead, dim_feedforward, dropout,
+            activation="gelu", batch_first=True, norm_first=True,
+        )
+        self.mid_attention = nn.MultiheadAttention(
+            d_model, nhead, dropout=dropout, batch_first=True,
+        )
+        self.gate = nn.Linear(3 * d_model, 1)
+
+    def forward(self, target, deep_memory, mid_memory, causal_mask, padding_mask):
+        query = self.norm1(target)
+        attended = self.self_attn(
+            query, query, query, attn_mask=causal_mask,
+            key_padding_mask=padding_mask, need_weights=False,
+        )[0]
+        target = target + self.dropout1(attended)
+
+        query = self.norm2(target)
+        deep_context = self.multihead_attn(
+            query, deep_memory, deep_memory, need_weights=False,
+        )[0]
+        mid_context = self.mid_attention(
+            query, mid_memory, mid_memory, need_weights=False,
+        )[0]
+        gate = self.gate(torch.cat((query, mid_context, deep_context), dim=-1)).sigmoid()
+        target = target + self.dropout2(gate * mid_context + (1 - gate) * deep_context)
+
+        hidden = self.activation(self.linear1(self.norm3(target)))
+        hidden = self.linear2(self.dropout(hidden))
+        return target + self.dropout3(hidden)
+
+
 class CaptionDecoder(nn.Module):
     """Pre-LN Transformer decoder over token embeddings, cross-attending to visual memory."""
 
@@ -63,8 +99,10 @@ class CaptionDecoder(nn.Module):
         dropout: float = 0.1,
         max_seq_len: int = 40,
         pad_idx: int = PAD_ID,
+        gated_multilevel: bool = False,
     ):
         super().__init__()
+        self.gated_multilevel = gated_multilevel
         if d_model % nhead:
             raise ValueError("d_model must be divisible by nhead")
         self.d_model = d_model
@@ -85,9 +123,17 @@ class CaptionDecoder(nn.Module):
             norm_first=True,
         )
         self.transformer = nn.TransformerDecoder(layer, num_layers=num_layers)
+        if gated_multilevel:
+            self.transformer.layers[-1] = GatedCrossAttentionLayer(
+                d_model, nhead, dim_feedforward, dropout,
+            )
         self.output = nn.Linear(d_model, vocab_size)
 
         self._reset_parameters(vocab_size, pad_idx)
+        if gated_multilevel:
+            gate = self.transformer.layers[-1].gate
+            nn.init.zeros_(gate.weight)
+            nn.init.zeros_(gate.bias)
 
     def _reset_parameters(self, vocab_size: int, pad_idx: int) -> None:
         for module in self.modules():
@@ -108,9 +154,16 @@ class CaptionDecoder(nn.Module):
         return torch.ones(length, length, dtype=torch.bool, device=device).triu(1)
 
     def forward(self, memory: torch.Tensor, input_tokens: torch.Tensor) -> torch.Tensor:
+        return self.output(self._decode_hidden(memory, input_tokens, mask_padding=True))
+
+    def next_logits(self, memory: torch.Tensor, tokens: torch.Tensor) -> torch.Tensor:
+        # Generated prefixes never contain padding.
+        return self.output(self._decode_hidden(memory, tokens, mask_padding=False)[:, -1, :])
+
+    def _decode_hidden(self, memory, input_tokens, *, mask_padding: bool) -> torch.Tensor:
         if input_tokens.ndim != 2:
             raise ValueError(f"input_tokens must be [B, T], got {tuple(input_tokens.shape)}")
-        batch, length = input_tokens.shape
+        length = input_tokens.shape[1]
         if length > self.max_seq_len:
             raise ValueError(
                 f"Sequence length {length} exceeds max_seq_len {self.max_seq_len}"
@@ -119,14 +172,20 @@ class CaptionDecoder(nn.Module):
         target = self.dropout(
             self.token_embedding(input_tokens) + self.position_embedding(positions)
         )
-        padding_mask = input_tokens.eq(self.pad_idx)
-        hidden = self.transformer(
-            target,
-            memory,
-            tgt_mask=self._causal_mask(length, input_tokens.device),
-            tgt_key_padding_mask=padding_mask,
-        )
-        return self.output(hidden)
+        padding_mask = input_tokens.eq(self.pad_idx) if mask_padding else None
+        causal_mask = self._causal_mask(length, input_tokens.device)
+        if not self.gated_multilevel:
+            return self.transformer(
+                target, memory, tgt_mask=causal_mask, tgt_key_padding_mask=padding_mask,
+            )
+
+        shared_memory, deep_memory, mid_memory = memory.chunk(3, dim=-1)
+        *earlier_layers, final_layer = self.transformer.layers
+        for layer in earlier_layers:
+            target = layer(
+                target, shared_memory, tgt_mask=causal_mask, tgt_key_padding_mask=padding_mask,
+            )
+        return final_layer(target, deep_memory, mid_memory, causal_mask, padding_mask)
 
 
 class CaptionModel(nn.Module):
@@ -145,13 +204,24 @@ class CaptionModel(nn.Module):
         max_seq_len: int = 40,
         max_img_tokens: int = 196,
         pad_idx: int = PAD_ID,
+        cross_attention: str = "standard",
+        deep_feature_dim: int | None = None,
     ):
         super().__init__()
+        if cross_attention not in {"standard", "gated_multilevel"}:
+            raise ValueError(f"Unknown cross-attention mode: {cross_attention!r}")
+        gated_multilevel = cross_attention == "gated_multilevel"
+        if gated_multilevel and (deep_feature_dim is None or not 0 < deep_feature_dim < encoder_dim):
+            raise ValueError("Gated attention requires 0 < deep_feature_dim < encoder_dim")
+        self.deep_feature_dim = deep_feature_dim if gated_multilevel else None
         self.encoder_dim = int(encoder_dim)
         self.d_model = int(d_model)
         self.max_seq_len = int(max_seq_len)
         self.pad_idx = int(pad_idx)
         self.bridge = VisualBridge(encoder_dim, d_model, kind=bridge, dropout=dropout)
+        if self.deep_feature_dim is not None:
+            self.deep_bridge = VisualBridge(self.deep_feature_dim, d_model, kind="linear_ln")
+            self.mid_bridge = VisualBridge(encoder_dim - self.deep_feature_dim, d_model, kind="linear_ln")
         self.image_position_embedding = nn.Embedding(max_img_tokens, d_model)
         nn.init.normal_(self.image_position_embedding.weight, mean=0.0, std=0.02)
         self.decoder = CaptionDecoder(
@@ -163,6 +233,7 @@ class CaptionModel(nn.Module):
             dropout=dropout,
             max_seq_len=max_seq_len,
             pad_idx=pad_idx,
+            gated_multilevel=gated_multilevel,
         )
         # Make the architecture easy to reconstruct from a checkpoint.
         self.architecture = {
@@ -178,15 +249,25 @@ class CaptionModel(nn.Module):
             "max_img_tokens": int(max_img_tokens),
             "pad_idx": int(pad_idx),
         }
+        if gated_multilevel:
+            self.architecture.update(cross_attention=cross_attention, deep_feature_dim=self.deep_feature_dim)
 
     # -- visual memory ------------------------------------------------------
     def encode_visual(self, features: torch.Tensor) -> torch.Tensor:
-        """``[B, S, C]`` encoder tokens -> ``[B, S, D]`` cross-attention memory."""
+        """Project aligned visual tokens to shared and optional stage-specific memory."""
         if features.ndim != 3:
             raise ValueError(f"Expected [B, S, C] features, got {tuple(features.shape)}")
         positions = torch.arange(features.shape[1], device=features.device)
-        memory = self.bridge(features)
-        return memory + self.image_position_embedding(positions).unsqueeze(0)
+        position_embedding = self.image_position_embedding(positions).unsqueeze(0)
+        shared = self.bridge(features) + position_embedding
+        if self.deep_feature_dim is None:
+            return shared
+        mid_feature_dim = self.encoder_dim - self.deep_feature_dim
+        deep, mid = features.split((self.deep_feature_dim, mid_feature_dim), dim=-1)
+        deep_memory = self.deep_bridge(deep) + position_embedding
+        mid_memory = self.mid_bridge(mid) + position_embedding
+        # Keep a single tensor so beam search and ensembles can expand/index it as before.
+        return torch.cat((shared, deep_memory, mid_memory), dim=-1)
 
     # -- training / scoring forward ----------------------------------------
     def forward(self, features: torch.Tensor, input_tokens: torch.Tensor) -> torch.Tensor:
@@ -235,15 +316,7 @@ class CaptionModel(nn.Module):
             generated: list[list[int]] = [[] for _ in range(batch)]
 
             for step in range(max_new_tokens):
-                length = tokens.shape[1]
-                positions = torch.arange(length, device=device).unsqueeze(0)
-                target = self.decoder.token_embedding(tokens) + self.decoder.position_embedding(positions)
-                hidden = self.decoder.transformer(
-                    target,
-                    memory,
-                    tgt_mask=self.decoder._causal_mask(length, device),
-                )
-                logits = self.decoder.output(hidden[:, -1, :]).clone()
+                logits = self.decoder.next_logits(memory, tokens)
 
                 logits[:, bos_id] = float("-inf")
                 logits[:, pad_id] = float("-inf")

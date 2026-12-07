@@ -53,23 +53,11 @@ def generate_ensemble(
         generated: list[list[int]] = [[] for _ in range(batch)]
 
         for step in range(max_new_tokens):
-            length = tokens.shape[1]
-            positions = torch.arange(length, device=device).unsqueeze(0)
-            causal_mask = torch.ones(
-                length, length, dtype=torch.bool, device=device
-            ).triu(1)
             logits = 0.0
             for model, memory, weight in zip(models, memories, weights):
                 if weight == 0:
                     continue
-                target = (
-                    model.decoder.token_embedding(tokens)
-                    + model.decoder.position_embedding(positions)
-                )
-                hidden = model.decoder.transformer(
-                    target, memory, tgt_mask=causal_mask
-                )
-                logits = logits + weight * model.decoder.output(hidden[:, -1, :])
+                logits = logits + weight * model.decoder.next_logits(memory, tokens)
             logits = logits / total_weight
             logits = logits.clone()
             logits[:, bos_id] = float("-inf")
