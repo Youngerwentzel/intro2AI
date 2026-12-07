@@ -123,6 +123,8 @@ def main() -> int:
     parser.add_argument("--threshold", type=float, default=0.30, help="low-score threshold (default 0.30)")
     parser.add_argument("--margin", type=float, default=0.02, help="ensemble-dropped margin (default 0.02)")
     parser.add_argument("--preview", type=int, default=0, help="render N worst images to a contact sheet")
+    parser.add_argument("--write-low-subset", action="store_true",
+                        help="write low_all_ids.csv (images below threshold in every run)")
     parser.add_argument("--device", default="auto")
     args = parser.parse_args()
 
@@ -182,6 +184,11 @@ def main() -> int:
     table[dropped].sort_values(f"sim_{last}").to_csv(
         output_dir / f"dropped_by_{last}.csv", index=False, encoding="utf-8-sig"
     )
+    if args.write_low_subset:
+        low_path = output_dir / "low_all_ids.csv"
+        table.loc[all_low, ["image_id"]].to_csv(low_path, index=False, encoding="utf-8-sig")
+        summary["low_subset_path"] = str(low_path)
+        print(f"[subset] wrote {int(all_low.sum())} low ids -> {low_path}")
 
     if args.subset:
         subset_ids = read_subset(Path(args.subset))
