@@ -93,8 +93,8 @@ bananas). These are not model errors.
 | 3e-4 single (0.645581) | | | | |
 | 5e-4 single | | | | |
 | 0.5/0.5 ensemble (0.655976) | | | | |
-| A: denser intermediate grid | | | | |
-| B: gated two-stage cross-attention | | | | |
+| A: dense 20×20 penultimate (0.648631) | 0.648631 | | | published by Person A, beam 3 / lp 1.0 |
+| B: gated two-stage cross-attention | | | | implemented, training pending |
 | A+B if both help | | | | |
 
 Pick the final model on the **full validation mean**; use the 85-image subset and the
