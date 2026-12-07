@@ -343,9 +343,129 @@ def search_beam(
 
 
 
+class DenseCaptionModel(CaptionModel):
+    """Dual-stage dense visual memory with one Linear→LayerNorm bridge per stage.
+
+    The cached layout is: ``final`` tokens first, then a denser ``penultimate``
+    grid.  Penultimate channels are zero-padded to the final channel count in the
+    cache so the shared trainer can treat the cache as one tensor.  This class
+    slices the two groups, projects each with its own bridge, adds separate 2-D
+    position embeddings and a stage embedding, then concatenates the projected
+    tokens for the unchanged Transformer decoder.
+    """
+
+    def __init__(
+        self,
+        vocab_size: int,
+        final_channels: int = 512,
+        encoder_dim: int | None = None,
+        penultimate_channels: int = 256,
+        final_tokens: int = 256,
+        penultimate_tokens: int = 400,
+        d_model: int = 256,
+        nhead: int = 4,
+        num_layers: int = 2,
+        dim_feedforward: int = 512,
+        dropout: float = 0.1,
+        bridge: str = "separate_linear_ln",
+        max_seq_len: int = 40,
+        max_img_tokens: int | None = None,
+        pad_idx: int = PAD_ID,
+        model_type: str = "dense_multilevel",
+        layout: str = "final_then_penultimate_padded_channels",
+    ):
+        nn.Module.__init__(self)
+        self.model_type = model_type
+        self.final_channels = int(final_channels)
+        self.penultimate_channels = int(penultimate_channels)
+        self.final_tokens = int(final_tokens)
+        self.penultimate_tokens = int(penultimate_tokens)
+        self.encoder_dim = self.final_channels
+        self.d_model = int(d_model)
+        self.max_seq_len = int(max_seq_len)
+        self.pad_idx = int(pad_idx)
+        self.max_img_tokens = int(max_img_tokens or (self.final_tokens + self.penultimate_tokens))
+
+        self.bridge_final = VisualBridge(
+            self.final_channels, d_model, kind="linear_ln", dropout=dropout
+        )
+        self.bridge_penultimate = VisualBridge(
+            self.penultimate_channels, d_model, kind="linear_ln", dropout=dropout
+        )
+        self.final_position_embedding = nn.Embedding(self.final_tokens, d_model)
+        self.penultimate_position_embedding = nn.Embedding(self.penultimate_tokens, d_model)
+        self.stage_embedding = nn.Embedding(2, d_model)
+        nn.init.normal_(self.final_position_embedding.weight, mean=0.0, std=0.02)
+        nn.init.normal_(self.penultimate_position_embedding.weight, mean=0.0, std=0.02)
+        nn.init.normal_(self.stage_embedding.weight, mean=0.0, std=0.02)
+        self.decoder = CaptionDecoder(
+            vocab_size=vocab_size,
+            d_model=d_model,
+            nhead=nhead,
+            num_layers=num_layers,
+            dim_feedforward=dim_feedforward,
+            dropout=dropout,
+            max_seq_len=max_seq_len,
+            pad_idx=pad_idx,
+        )
+        self.architecture = {
+            "model_type": model_type,
+            "vocab_size": int(vocab_size),
+            "encoder_dim": self.final_channels,
+            "final_channels": self.final_channels,
+            "penultimate_channels": self.penultimate_channels,
+            "final_tokens": self.final_tokens,
+            "penultimate_tokens": self.penultimate_tokens,
+            "d_model": int(d_model),
+            "nhead": int(nhead),
+            "num_layers": int(num_layers),
+            "dim_feedforward": int(dim_feedforward),
+            "dropout": float(dropout),
+            "bridge": "separate_linear_ln",
+            "max_seq_len": int(max_seq_len),
+            "max_img_tokens": self.max_img_tokens,
+            "pad_idx": int(pad_idx),
+            "layout": layout,
+        }
+
+    def encode_visual(self, features: torch.Tensor) -> torch.Tensor:
+        if features.ndim != 3:
+            raise ValueError(f"Expected [B, S, {self.final_channels}] features, got {tuple(features.shape)}")
+        if features.shape[-1] != self.final_channels:
+            raise ValueError(
+                f"Dense model expects {self.final_channels} channels, got {features.shape[-1]}"
+            )
+        total_tokens = self.final_tokens + self.penultimate_tokens
+        if features.shape[1] < total_tokens:
+            raise ValueError(
+                f"Dense model expects at least {total_tokens} tokens, got {features.shape[1]}"
+            )
+
+        final = features[:, : self.final_tokens, :]
+        penultimate = features[
+            :, self.final_tokens : total_tokens, : self.penultimate_channels
+        ]
+        final_memory = self.bridge_final(final) + self.final_position_embedding(
+            torch.arange(self.final_tokens, device=features.device)
+        ).unsqueeze(0)
+        penultimate_memory = self.bridge_penultimate(
+            penultimate
+        ) + self.penultimate_position_embedding(
+            torch.arange(self.penultimate_tokens, device=features.device)
+        ).unsqueeze(0)
+        stage_ids = torch.tensor([0, 1], device=features.device)
+        stage_vectors = self.stage_embedding(stage_ids)
+        final_memory = final_memory + stage_vectors[0].view(1, 1, -1)
+        penultimate_memory = penultimate_memory + stage_vectors[1].view(1, 1, -1)
+        return torch.cat((final_memory, penultimate_memory), dim=1)
+
+
 def build_model_from_architecture(architecture: dict, device: torch.device | str = "cpu") -> CaptionModel:
-    """Reconstruct a :class:`CaptionModel` from a saved architecture dict."""
-    model = CaptionModel(**architecture)
+    """Reconstruct a saved model, including the opt-in dense multilevel variant."""
+    if architecture.get("model_type") == "dense_multilevel":
+        model = DenseCaptionModel(**architecture)
+    else:
+        model = CaptionModel(**architecture)
     return model.to(device)
 
 

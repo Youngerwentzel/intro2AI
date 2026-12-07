@@ -11,6 +11,7 @@ configuration raises instead of silently training on stale features.
 from __future__ import annotations
 
 import hashlib
+import math
 import time
 from pathlib import Path
 from typing import Sequence
@@ -40,7 +41,11 @@ def build_encoder(
         name,
         pretrained=pretrained,
         features_only=True,
-        out_indices=(-2, -1) if feature_mode == "spatial_multilevel" else (-1,),
+        out_indices=(
+            (-2, -1)
+            if feature_mode in {"spatial_multilevel", "spatial_multilevel_dense"}
+            else (-1,)
+        ),
     )
     model.to(device)
     model.eval()
@@ -101,17 +106,23 @@ def encoder_state_sha256(model) -> str:
 # ---------------------------------------------------------------------------
 def feature_cache_path(cache_dir: str | Path, encoder: EncoderConfig, split: str) -> Path:
     slug = slugify(encoder.name)
-    return Path(cache_dir) / f"{slug}_{encoder.feature_mode}_{encoder.image_size}_{split}.pt"
+    mode = encoder.feature_mode
+    if mode == "spatial_multilevel_dense":
+        mode = f"{mode}{encoder.dense_penultimate_grid}"
+    return Path(cache_dir) / f"{slug}_{mode}_{encoder.image_size}_{split}.pt"
 
 
 def _cache_signature(encoder: EncoderConfig) -> dict:
-    return {
+    signature = {
         "encoder_name": encoder.name,
         "pretrained": bool(encoder.pretrained),
         "feature_mode": encoder.feature_mode,
         "image_size": int(encoder.image_size),
         "dtype": encoder.dtype,
     }
+    if encoder.feature_mode == "spatial_multilevel_dense":
+        signature["dense_penultimate_grid"] = int(encoder.dense_penultimate_grid)
+    return signature
 
 
 def validate_cache_meta(meta: dict, encoder: EncoderConfig) -> None:
@@ -130,24 +141,77 @@ def validate_cache_meta(meta: dict, encoder: EncoderConfig) -> None:
         )
 
 
-def feature_tokens_from_maps(feature_maps, feature_mode: str) -> torch.Tensor:
-    """Convert an encoder feature-map list to ``[B, positions, channels]`` tokens."""
+def feature_tokens_from_maps(
+    feature_maps,
+    feature_mode: str,
+    dense_penultimate_grid: int | None = None,
+) -> torch.Tensor:
+    """Convert encoder feature maps to the cached token layout.
+
+    * ``spatial``: final stage only, ``[B, 256, 512]``.
+    * ``spatial_multilevel``: pooled penultimate concatenated to final channels,
+      ``[B, 256, 768]``.
+    * ``spatial_multilevel_dense``: final-stage tokens followed by denser
+      penultimate tokens, with the penultimate channels zero-padded to the final
+      channel count.  The layout is recorded in cache metadata and the checkpoint.
+    """
     last = feature_maps[-1]
+    if feature_mode == "spatial":
+        return last.flatten(2).transpose(1, 2)
+
     if feature_mode == "spatial_multilevel":
         if len(feature_maps) < 2:
             raise ValueError("spatial_multilevel needs two encoder feature stages")
-        # Align shallower detail to the deeper stage's grid and keep its channels.
         earlier = F.adaptive_avg_pool2d(feature_maps[-2], last.shape[-2:])
         last = torch.cat((last, earlier), dim=1)
-    elif feature_mode != "spatial":
-        raise ValueError(f"Unknown feature_mode {feature_mode!r}")
-    return last.flatten(2).transpose(1, 2)
+        return last.flatten(2).transpose(1, 2)
+
+    if feature_mode == "spatial_multilevel_dense":
+        if len(feature_maps) < 2 or dense_penultimate_grid is None:
+            raise ValueError("dense multilevel needs two stages and a penultimate grid")
+        final_tokens = last.flatten(2).transpose(1, 2)
+        # MPS adaptive_avg_pool2d requires integer divisibility (32 -> 20 is not),
+        # so use deterministic bilinear resampling to the intermediate grid.
+        penultimate_map = F.interpolate(
+            feature_maps[-2],
+            size=(dense_penultimate_grid, dense_penultimate_grid),
+            mode="bilinear",
+            align_corners=False,
+        )
+        penultimate_tokens = penultimate_map.flatten(2).transpose(1, 2)
+        final_channels = final_tokens.shape[-1]
+        penultimate_channels = penultimate_tokens.shape[-1]
+        if penultimate_channels > final_channels:
+            raise ValueError(
+                "Penultimate stage has more channels than the final stage; "
+                "choose a different layout"
+            )
+        if penultimate_channels < final_channels:
+            padding = torch.zeros(
+                (
+                    penultimate_tokens.shape[0],
+                    penultimate_tokens.shape[1],
+                    final_channels - penultimate_channels,
+                ),
+                dtype=penultimate_tokens.dtype,
+                device=penultimate_tokens.device,
+            )
+            penultimate_tokens = torch.cat((penultimate_tokens, padding), dim=-1)
+        return torch.cat((final_tokens, penultimate_tokens), dim=1)
+
+    raise ValueError(f"Unknown feature_mode {feature_mode!r}")
 
 
-def encode_visual_tokens(model, images: torch.Tensor, feature_mode: str) -> torch.Tensor:
+def encode_visual_tokens(
+    model,
+    images: torch.Tensor,
+    feature_mode: str,
+    dense_penultimate_grid: int | None = None,
+) -> torch.Tensor:
     """Use the same feature layout for cache construction and image inference."""
-    return feature_tokens_from_maps(model(images), feature_mode)
-
+    return feature_tokens_from_maps(
+        model(images), feature_mode, dense_penultimate_grid=dense_penultimate_grid
+    )
 
 # ---------------------------------------------------------------------------
 # Extraction
@@ -163,6 +227,7 @@ def extract_features(
     dtype: str = "float16",
     progress: bool = True,
     feature_mode: str = "spatial",
+    dense_penultimate_grid: int | None = None,
 ) -> torch.Tensor:
     """Encode all images into ``[N, H*W, C]`` tokens on CPU."""
     if not image_paths:
@@ -180,7 +245,9 @@ def extract_features(
             with Image.open(path) as image:
                 images.append(transform(image.convert("RGB")))
         batch = torch.stack(images).to(device)
-        tokens = encode_visual_tokens(model, batch, feature_mode).to(storage_dtype).cpu()
+        tokens = encode_visual_tokens(
+            model, batch, feature_mode, dense_penultimate_grid=dense_penultimate_grid
+        ).to(storage_dtype).cpu()
         if not torch.isfinite(tokens).all():
             raise ValueError("Encoder produced NaN/Inf features; check preprocessing")
         # Allocate the cache once to avoid duplicating the entire split at concatenation.
@@ -203,6 +270,28 @@ def extract_features(
 
     assert features is not None
     return features
+
+
+def dense_layout_meta(encoder_config: EncoderConfig, model, features: torch.Tensor) -> dict:
+    """Metadata for the dense two-stage token layout (empty for other modes)."""
+    if encoder_config.feature_mode != "spatial_multilevel_dense":
+        return {}
+    grid = int(encoder_config.dense_penultimate_grid)
+    penultimate_tokens = grid * grid
+    final_tokens = int(features.shape[1]) - penultimate_tokens
+    final_grid = int(round(math.sqrt(final_tokens)))
+    if final_grid * final_grid != final_tokens or final_tokens <= 0:
+        raise ValueError(f"Invalid dense final token count {final_tokens}")
+    channels = list(model.feature_info.channels())
+    return {
+        "dense_penultimate_grid": grid,
+        "final_tokens": final_tokens,
+        "penultimate_tokens": penultimate_tokens,
+        "final_grid": final_grid,
+        "final_channels": int(features.shape[2]),
+        "penultimate_channels": int(channels[-2]),
+        "layout": "final_then_penultimate_padded_channels",
+    }
 
 
 def build_feature_cache(
@@ -246,6 +335,11 @@ def build_feature_cache(
         dtype=encoder_config.dtype,
         progress=progress,
         feature_mode=encoder_config.feature_mode,
+        dense_penultimate_grid=(
+            encoder_config.dense_penultimate_grid
+            if encoder_config.feature_mode == "spatial_multilevel_dense"
+            else None
+        ),
     )
     elapsed = time.perf_counter() - started
     empty_device_cache(device)
@@ -260,6 +354,7 @@ def build_feature_cache(
             "num_images": len(image_ids),
             "num_positions": int(features.shape[1]),
             "channels": int(features.shape[2]),
+            **(dense_layout_meta(encoder_config, model, features)),
             "feature_shape": list(features.shape),
             "storage_dtype": str(features.dtype),
             "split": split,

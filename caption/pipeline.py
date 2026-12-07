@@ -11,7 +11,7 @@ import torch
 from .config import ExperimentConfig
 from .data import CaptionVocabulary, SplitInfo, load_split
 from .features import ensure_feature_cache
-from .model import CaptionModel, build_model_from_architecture
+from .model import CaptionModel, DenseCaptionModel, build_model_from_architecture
 
 
 # ---------------------------------------------------------------------------
@@ -105,18 +105,40 @@ def build_model(
     num_positions: int,
     device: torch.device | str,
 ) -> CaptionModel:
-    model = CaptionModel(
-        vocab_size=vocabulary_size,
-        encoder_dim=encoder_dim,
-        d_model=cfg.model.d_model,
-        nhead=cfg.model.nhead,
-        num_layers=cfg.model.num_layers,
-        dim_feedforward=cfg.model.dim_feedforward,
-        dropout=cfg.model.dropout,
-        bridge=cfg.model.bridge,
-        max_seq_len=cfg.model.max_seq_len,
-        max_img_tokens=max(cfg.model.max_img_tokens, num_positions),
-    )
+    if cfg.encoder.feature_mode == "spatial_multilevel_dense":
+        grid = int(cfg.encoder.dense_penultimate_grid)
+        penultimate_tokens = grid * grid
+        final_tokens = int(num_positions) - penultimate_tokens
+        if final_tokens <= 0:
+            raise ValueError("Dense cache has fewer tokens than the penultimate grid")
+        model = DenseCaptionModel(
+            vocab_size=vocabulary_size,
+            final_channels=encoder_dim,
+            penultimate_channels=cfg.model.dense_penultimate_channels,
+            final_tokens=final_tokens,
+            penultimate_tokens=penultimate_tokens,
+            d_model=cfg.model.d_model,
+            nhead=cfg.model.nhead,
+            num_layers=cfg.model.num_layers,
+            dim_feedforward=cfg.model.dim_feedforward,
+            dropout=cfg.model.dropout,
+            bridge=cfg.model.bridge,
+            max_seq_len=cfg.model.max_seq_len,
+            max_img_tokens=max(cfg.model.max_img_tokens, num_positions),
+        )
+    else:
+        model = CaptionModel(
+            vocab_size=vocabulary_size,
+            encoder_dim=encoder_dim,
+            d_model=cfg.model.d_model,
+            nhead=cfg.model.nhead,
+            num_layers=cfg.model.num_layers,
+            dim_feedforward=cfg.model.dim_feedforward,
+            dropout=cfg.model.dropout,
+            bridge=cfg.model.bridge,
+            max_seq_len=cfg.model.max_seq_len,
+            max_img_tokens=max(cfg.model.max_img_tokens, num_positions),
+        )
     return model.to(device)
 
 

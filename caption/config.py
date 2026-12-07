@@ -47,8 +47,12 @@ class EncoderConfig:
     # "spatial" keeps the [C, H, W] feature map as C-major tokens,
     # e.g. [512, 16, 16] -> [256, 512].
     # "spatial_multilevel" aligns and concatenates the last two stages.
+    # "spatial_multilevel_dense" keeps a denser penultimate grid and concatenates
+    # the two stages as separate token groups (padded to the final channel count).
     feature_mode: str = "spatial"
     image_size: int = 512
+    # Only used by spatial_multilevel_dense: penultimate grid side (native is 32).
+    dense_penultimate_grid: int = 20
     # Images per encoder forward pass (feature-cache construction only).
     batch_size: int = 8
     cache_dir: str = "features"
@@ -62,6 +66,8 @@ class ModelConfig:
     """Bridge + Transformer decoder.  The encoder is not part of the trained model."""
 
     encoder_dim: int = 512  # MaxViT-T last stage; checked against the cache.
+    # Only used by spatial_multilevel_dense: penultimate-stage channels.
+    dense_penultimate_channels: int = 256
     d_model: int = 256
     nhead: int = 4
     num_layers: int = 2
@@ -154,8 +160,19 @@ class ExperimentConfig:
             raise ValueError("data.max_len must be at least 3 (BOS + token + EOS)")
         if self.data.min_freq < 1:
             raise ValueError("data.min_freq must be >= 1")
-        if self.encoder.feature_mode not in {"spatial", "spatial_multilevel"}:
-            raise ValueError("encoder.feature_mode must be 'spatial' or 'spatial_multilevel'")
+        if self.encoder.feature_mode not in {
+            "spatial", "spatial_multilevel", "spatial_multilevel_dense"
+        }:
+            raise ValueError(
+                "encoder.feature_mode must be 'spatial', 'spatial_multilevel', "
+                "or 'spatial_multilevel_dense'"
+            )
+        if self.encoder.feature_mode == "spatial_multilevel_dense":
+            if not 16 < self.encoder.dense_penultimate_grid <= 32:
+                raise ValueError(
+                    "encoder.dense_penultimate_grid must be in (16, 32] for the "
+                    "dense multilevel mode"
+                )
         if self.encoder.dtype not in {"float16", "float32"}:
             raise ValueError("encoder.dtype must be 'float16' or 'float32'")
         if self.model.bridge not in {"linear", "linear_ln", "linear_ln_dropout"}:

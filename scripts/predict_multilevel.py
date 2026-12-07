@@ -182,7 +182,16 @@ def main() -> int:
             images = torch.stack(
                 [transform(Image.open(path).convert("RGB")) for path in chunk]
             ).to(device)
-            features = encode_visual_tokens(encoder, images, cfg.encoder.feature_mode).float()
+            features = encode_visual_tokens(
+                encoder,
+                images,
+                cfg.encoder.feature_mode,
+                dense_penultimate_grid=(
+                    cfg.encoder.dense_penultimate_grid
+                    if cfg.encoder.feature_mode == "spatial_multilevel_dense"
+                    else None
+                ),
+            ).float()
             generate_options = dict(
                 max_new_tokens=int(generation.get("max_new_tokens", 25)),
                 min_new_tokens=int(generation.get("min_new_tokens", 1)),

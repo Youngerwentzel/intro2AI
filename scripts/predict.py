@@ -193,8 +193,16 @@ def main() -> int:
                 [transform(Image.open(path).convert("RGB")) for path in chunk]
             ).to(device)
             feature_maps = encoder(images)
+            dense_grid = (
+                cfg.encoder.dense_penultimate_grid
+                if cfg is not None
+                and cfg.encoder.feature_mode == "spatial_multilevel_dense"
+                else None
+            )
             features_by_mode = {
-                mode: feature_tokens_from_maps(feature_maps, mode).float()
+                mode: feature_tokens_from_maps(
+                    feature_maps, mode, dense_penultimate_grid=dense_grid
+                ).float()
                 for mode in set(feature_modes)
             }
             generate_kwargs = {

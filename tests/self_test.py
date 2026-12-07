@@ -146,6 +146,36 @@ def check_ensemble(vocab_size: int = 25) -> None:
     print("[ok] mixed-feature ensemble generation is non-empty")
 
 
+def check_dense_layout() -> None:
+    """Dense two-stage layout, dual-bridge model, and architecture round-trip."""
+    torch.manual_seed(11)
+    feature_maps = [torch.randn(2, 4, 5, 5), torch.randn(2, 8, 3, 3)]
+    tokens = feature_tokens_from_maps(
+        feature_maps, "spatial_multilevel_dense", dense_penultimate_grid=4
+    )
+    assert tokens.shape == (2, 25, 8)
+    model = DenseCaptionModel(
+        vocab_size=30,
+        final_channels=8,
+        penultimate_channels=4,
+        final_tokens=9,
+        penultimate_tokens=16,
+        d_model=32,
+        nhead=2,
+        num_layers=1,
+        dim_feedforward=64,
+        dropout=0.0,
+        max_seq_len=12,
+        max_img_tokens=25,
+    )
+    logits = model(tokens, torch.tensor([[1, 4, 5, 2], [1, 6, 2, 0]]))
+    assert logits.shape == (2, 4, 30)
+    restored = build_model_from_architecture(model.architecture)
+    restored.load_state_dict(model.state_dict(), strict=True)
+    assert restored.architecture["model_type"] == "dense_multilevel"
+    print("[ok] dense two-stage layout/model/architecture round-trip")
+
+
 def check_checkpoint(vocab: CaptionVocabulary) -> None:
     torch.manual_seed(0)
     model = CaptionModel(

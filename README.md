@@ -22,7 +22,8 @@ Image 512×512
 
 | Model | Validation MiniLM (2,500 images) | R = (P−0.3)/0.7 | Prediction points |
 | --- | ---: | ---: | ---: |
-| **v2 3-model ensemble: multilevel + baseline + 3e-4 (0.6 / 0.2 / 0.2)** | **0.642101** | **48.9%** | **12/15** |
+| **v2 dense penultimate 20×20 single (Person A)** | **0.648631** | **49.8%** | **12/15** |
+| v2 3-model ensemble: multilevel + baseline + 3e-4 (0.6 / 0.2 / 0.2) | 0.642101 | 48.9% | 12/15 |
 | v2 multilevel single (3e-4) | 0.635816 | 48.0% | 12/15 |
 | v2 2-model ensemble: baseline + 3e-4 (0.4 / 0.6) | 0.629206 | 47.0% | 12/15 |
 | v2 single, lr 3e-4 | 0.615066 | 45.0% | 12/15 |
@@ -268,9 +269,9 @@ The v1 EfficientNet-B0 experiment configs and their results are under
 
 ---
 
-## Ensemble — highest validation score
+## Ensemble — 3-member multilevel candidate
 
-The best result is a **3-member output-level ensemble**:
+The strongest single model in this branch is the **dense 20×20 penultimate model** (0.648631). The best ensemble built locally is the **3-member output-level ensemble** below:
 
 | Member | Feature mode | Individual validation | Weight |
 | --- | --- | ---: | ---: |
@@ -397,7 +398,8 @@ See [RESULTS.md](RESULTS.md) for the full per-epoch table and the comparison tab
 
 | Run | Encoder | Best epoch | Val MiniLM | Runtime | Best checkpoint | Final model |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| **v2 3-model ensemble** | multilevel + 2 spatial | — | **0.6421** | — | — | **152.0 MB** |
+| **v2 dense 20×20 single (A)** | MaxViT-T 512, dense penultimate | 12 / 20 | **0.6486** | 22m 01s | 10.8 MB | **132.3 MB** |
+| v2 3-model ensemble | multilevel + 2 spatial | — | 0.6421 | — | — | 152.0 MB |
 | v2 multilevel single | MaxViT-T 512, multi-level | 19 / 20 | 0.6358 | 34m 19s | 9.9 MB | — |
 | v2 2-model ensemble | MaxViT-T 512 + 2 decoders | — | 0.6292 | — | — | 141.7 MB |
 | v2 single, lr 3e-4 | MaxViT-T 512 | 20 / 20 | 0.6151 | 10m 50s | 9.7 MB | 131.6 MB |

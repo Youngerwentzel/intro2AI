@@ -23,7 +23,8 @@ python3 scripts/evaluate.py \
 | v2 bridge_linear |  | bridge `linear` (no LayerNorm/dropout) | — | — | — | — | `runs/bridge_linear_maxvit` |
 | v2 decoder_1layer |  | 1 decoder layer | — | — | — | — | `runs/decoder_1layer_maxvit` |
 | v2 learning_rate_3e-4 | C | lr `3e-4` instead of `1e-3` | 20 / 20 | **0.615066** | 10m 50s | 9.7 MB | `runs/learning_rate_3e-4_maxvit` |
-| **v2 3-model ensemble** | shared | 0.6 × multilevel + 0.2 × baseline + 0.2 × 3e-4 | — | **0.642101** | — | **152.0 MB final** | `runs/maxvit_multilevel_ensemble` |
+| **v2 dense 20×20 single** | Person A | dense penultimate grid; separate per-stage Linear→LN; 656 tokens | 12 / 20 | **0.648631** | 22m 01s train | 10.8 MB | `runs/maxvit_multilevel_dense20` |
+| v2 3-model ensemble | shared | 0.6 × multilevel + 0.2 × baseline + 0.2 × 3e-4 | — | **0.642101** | — | 152.0 MB final | `runs/maxvit_multilevel_ensemble` |
 | v2 multilevel single | teammate | `spatial_multilevel` features + 3e-4 | 19 / 20 | **0.635816** | 34m 19s | 9.9 MB | `runs/multilevel` |
 | v2 2-model ensemble | shared | 0.4 × baseline + 0.6 × 3e-4 logit average | — | **0.629206** | — | 141.7 MB final | `runs/maxvit_ensemble` |
 
@@ -105,6 +106,94 @@ With Q ≈ 0.3:
 The 3-model ensemble is only **0.008 below** the 15-point boundary (0.65), but still
 inside the 12-point band on validation.  The hidden Test score may differ; treat this
 as a validation estimate, not a guaranteed band.
+
+## Person A — dense penultimate features (20×20)
+
+The actual MaxViT-T stages at 512×512 are:
+
+```text
+penultimate: [B, 256, 32, 32] -> 1024 tokens native
+final:       [B, 512, 16, 16] -> 256 tokens
+```
+
+Native 32×32 would give 1,280 tokens and a 9.4 GB training cache (plus 2.0 GB
+validation), so the experiment uses an intermediate **20×20** penultimate grid
+(400 tokens) via deterministic bilinear resampling.  Final stage stays 16×16.
+
+Layout and model:
+
+```text
+final 16×16 (256 tokens, 512 ch)  -> Linear(512,256) -> LayerNorm -> +2-D pos + stage 0
+pen   20×20 (400 tokens, 256 ch)  -> Linear(256,256) -> LayerNorm -> +2-D pos + stage 1
+concat along tokens                -> 656 visual memory tokens
+```
+
+The penultimate channels are zero-padded to 512 in the cache so the existing
+single-tensor trainer can be reused; the model slices the real 256 channels before
+its own projection.  The cache key is
+`..._spatial_multilevel_dense20_512_{train,val}.pt`; metadata and checkpoint
+architecture record `final_tokens=256`, `penultimate_tokens=400`, grid 20, and
+`layout=final_then_penultimate_padded_channels`.  The encoder is frozen and the
+decoder remains 2 layers × 256.
+
+| Quantity | Value |
+| --- | ---: |
+| Visual tokens | **656** |
+| Train cache | **8.06 GB** (7.51 GiB) |
+| Val cache | **1.68 GB** (1.56 GiB) |
+| Feature extraction | 19m 27s |
+| Training | 22m 01s (16 epochs, early stop; best epoch 12) |
+| Best greedy validation | 0.644285 |
+| **Beam-3 / lp-1.0 validation** | **0.648631** |
+| Model params | 2,686,347 |
+| Final model bytes | 132,290,513 (126.2 MiB) |
+| Beam-3 inference, 2,500 images | 4m 07s |
+
+Beam-3 result vs the shared targets: **+0.00305 over the strongest single
+(0.645581)**, but **−0.00735 below the current ensemble (0.655976)**.  R =
+(0.648631−0.3)/0.7 = **49.8%**, still just below the 0.65 (15/15) boundary.
+
+Commands:
+
+```bash
+python3 scripts/prepare_features.py \
+  --config configs/exp_maxvit_multilevel_dense20.yaml \
+  --data-root /path/to/AIAA2205Project
+
+python3 scripts/train.py \
+  --config configs/exp_maxvit_multilevel_dense20.yaml \
+  --data-root /path/to/AIAA2205Project \
+  --output-dir runs/maxvit_multilevel_dense20
+
+python3 scripts/predict_multilevel.py \
+  --checkpoint runs/maxvit_multilevel_dense20/checkpoints/best.pt \
+  --split validation --beam-size 3 --length-penalty 1.0 \
+  --data-root /path/to/AIAA2205Project \
+  --output runs/maxvit_multilevel_dense20/val_predictions/beam3.csv
+
+python3 scripts/export_model.py \
+  --checkpoint runs/maxvit_multilevel_dense20/checkpoints/best.pt
+```
+
+Qualitative checks against C's named errors:
+
+| Image | Reference | A prediction | Verdict |
+| --- | --- | --- | --- |
+| `01802` | woman driving, talking on phone | man and woman in front of blue car | phone/driver missed |
+| `00018` | man jumping in air | woman standing in front of building | action/subject missed |
+| `00841` | pink motorbike parked | man in pink shirt next to pink motorcycle | color/object partly captured, subject wrong |
+| `00409` | woman with back to camera in field | man and woman playing soccer | subject/action wrong |
+| `00176` | woman playing harp | man in black hat sitting on pile of water | object/action wrong |
+| `01675` | child in stroller in grass | little boy in red hat sitting in stroller | improved |
+| `01575` | bananas on cloth | bird eating seeds | focus difference (bird is visible) |
+| `00722` | man looking at painting of girl in blue dress | man looking at picture of painting on wall | relation captured, detail missed |
+
+**Fixed 85-image subset:** C's `seed123_validation_error_analysis.csv` is not in
+this workspace (only a Windows `D:/...` path was provided).  A local reconstruction
+using this workspace's baseline and 3e-4 predictions (both < 0.30) yields **104**
+images, not 85, so it is reported separately: dense A mean **0.306987**, 50/104 at
+or above 0.30; baseline 0.180176 and 3e-4 0.182421.  Do not treat this as C's fixed
+85.  Re-run with the CSV's IDs once it is copied into the repo.
 
 ## v2 multilevel features and the 3-model ensemble
 
