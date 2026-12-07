@@ -34,6 +34,7 @@ if str(ROOT) not in sys.path:
 from caption.config import ExperimentConfig, resolve_data_root  # noqa: E402
 from caption.data import CaptionVocabulary, load_split  # noqa: E402
 from caption.ensemble import generate_ensemble_multifeature  # noqa: E402
+from caption.ensemble_equal_weight import generate_equal_weight_beam  # noqa: E402
 from caption.evaluator import MiniLMEvaluator  # noqa: E402
 from caption.features import (  # noqa: E402
     build_encoder,
@@ -61,6 +62,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", default="auto", help="auto|mps|cuda|cpu")
     parser.add_argument("--batch-size", type=int, default=None,
                         help="images per forward pass (default: encoder.batch_size from the config)")
+    parser.add_argument("--beam-size", type=int, default=None,
+                        help="override the beam size stored in a probability-averaged ensemble")
+    parser.add_argument("--length-penalty", type=float, default=None,
+                        help="override the beam length penalty stored in the artifact")
     parser.add_argument("--no-score", action="store_true", help="skip MiniLM scoring for validation")
     parser.add_argument("--limit", type=int, default=None, help="debug: only the first N images")
     parser.add_argument("--json-out", default=None)
@@ -117,7 +122,21 @@ def load_inference_assets(args, cfg: ExperimentConfig | None):
         if expected_hash and encoder_state_sha256(encoder) != expected_hash:
             raise ValueError("Encoder weights in final_model.pt do not match their recorded hash")
         generation = payload["generation"]
-        return models, weights, feature_modes, vocabulary, generation, encoder, image_size, expected_hash, cfg
+        method = payload.get("method")
+        decoding = payload.get("decoding", {})
+        return (
+            models,
+            weights,
+            feature_modes,
+            vocabulary,
+            generation,
+            encoder,
+            image_size,
+            expected_hash,
+            cfg,
+            method,
+            decoding,
+        )
 
     checkpoint = load_checkpoint(args.checkpoint, map_location="cpu")
     cfg = ExperimentConfig.from_dict(checkpoint["config"])
@@ -134,7 +153,19 @@ def load_inference_assets(args, cfg: ExperimentConfig | None):
             "timm weights cache."
         )
     generation = checkpoint["generation"]
-    return [model], [1.0], [feature_mode], vocabulary, generation, encoder, int(cfg.encoder.image_size), expected_hash, cfg
+    return (
+        [model],
+        [1.0],
+        [feature_mode],
+        vocabulary,
+        generation,
+        encoder,
+        int(cfg.encoder.image_size),
+        expected_hash,
+        cfg,
+        None,
+        {},
+    )
 
 def main() -> int:
     args = parse_args()
@@ -149,7 +180,7 @@ def main() -> int:
     data_root = resolve_data_root(args.data_root, cfg.data_root if cfg else None, repo_root=ROOT)
     print(f"[predict] data root={data_root}")
 
-    models, weights, feature_modes, vocabulary, generation, encoder, image_size, _, cfg = load_inference_assets(args, cfg)
+    models, weights, feature_modes, vocabulary, generation, encoder, image_size, _, cfg, method, decoding = load_inference_assets(args, cfg)
     for model in models:
         model.to(device).eval()
     encoder.to(device).eval()
@@ -160,6 +191,21 @@ def main() -> int:
         batch_size = int(cfg.encoder.batch_size) if cfg is not None else 8
     else:
         batch_size = int(args.batch_size)
+    beam_size = int(args.beam_size) if args.beam_size is not None else int(decoding.get("beam_size", 1))
+    length_penalty = (
+        float(args.length_penalty)
+        if args.length_penalty is not None
+        else float(decoding.get("length_penalty", 0.7))
+    )
+    probability_ensemble = (
+        len(models) == 2 and len(set(feature_modes)) == 1 and method is not None
+        and "probability" in str(method).lower()
+    )
+    if method is not None and "probability" in str(method).lower() and not probability_ensemble:
+        raise ValueError(
+            "probability-averaged ensembles need exactly two members with the same feature mode"
+        )
+    print(f"[predict] method={method or 'single/logit'} | beam={beam_size} | length_penalty={length_penalty}")
     print(f"[predict] encoder batch size = {batch_size}")
 
     if args.split == "validation":
@@ -205,6 +251,14 @@ def main() -> int:
             if len(models) == 1:
                 token_ids = models[0].generate(
                     features_by_mode[feature_modes[0]], **generate_kwargs
+                )
+            elif probability_ensemble:
+                token_ids = generate_equal_weight_beam(
+                    models,
+                    features_by_mode[feature_modes[0]],
+                    beam_size=beam_size,
+                    length_penalty=length_penalty,
+                    **generate_kwargs,
                 )
             else:
                 token_ids = generate_ensemble_multifeature(

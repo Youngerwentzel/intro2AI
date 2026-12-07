@@ -40,7 +40,16 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--checkpoint-a", required=True, help="first member best.pt")
     parser.add_argument("--checkpoint-b", required=True, help="second member best.pt")
-    parser.add_argument("--weights", default="0.4,0.6", help="comma-separated logit weights, e.g. 0.4,0.6")
+    parser.add_argument("--weights", default="0.4,0.6", help="comma-separated member weights, e.g. 0.4,0.6")
+    parser.add_argument(
+        "--method",
+        choices=["logit", "probability"],
+        default="logit",
+        help="combine next-token logits (predict.py default) or next-token probabilities "
+        "(what the scored 0.655976 run used)",
+    )
+    parser.add_argument("--beam-size", type=int, default=1, help="decoding default stored in the artifact")
+    parser.add_argument("--length-penalty", type=float, default=0.7, help="beam length penalty stored in the artifact")
     parser.add_argument("--output", default="runs/maxvit_ensemble/model/final_model.pt")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--allow-encoder-mismatch", action="store_true")
@@ -76,7 +85,7 @@ def main() -> int:
 
     print(f"[ensemble] A={path_a}")
     print(f"[ensemble] B={path_b}")
-    print(f"[ensemble] weights={weights} (A, B)")
+    print(f"[ensemble] weights={weights} (A, B), method={args.method}")
 
     encoder = build_encoder(cfg_a.encoder.name, pretrained=True, device=args.device)
     current_hash = encoder_state_sha256(encoder)
@@ -101,7 +110,15 @@ def main() -> int:
     payload = {
         "format": "caption-ensemble-v1",
         "created_at": iso_now(),
-        "method": "weighted logit average",
+        "method": (
+            "next-token probability average"
+            if args.method == "probability"
+            else "weighted logit average"
+        ),
+        "decoding": {
+            "beam_size": int(args.beam_size),
+            "length_penalty": float(args.length_penalty),
+        },
         "encoder_name": cfg_a.encoder.name,
         "image_size": int(cfg_a.encoder.image_size),
         "feature_mode": cfg_a.encoder.feature_mode,
